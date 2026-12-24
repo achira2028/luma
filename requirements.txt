@@ -1,0 +1,7 @@
+mss>=9.0.1
+numpy>=1.26.0
+Pillow>=10.0.0
+winocr>=0.0.12
+google-genai>=3.8.0
+python-dotenv>=1.0.1
+PySide6>=6.7.0

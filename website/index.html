@@ -1,0 +1,737 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Luma — Real-time Movie Subtitle Translator for Windows 11</title>
+  <meta name="description" content="โปรแกรมแปลซับหนังและซีรีส์บนหน้าจอ Windows 11 แบบเรียลไทม์ รองรับ Gemini AI และ Local Ollama คลิกทะลุได้ พร้อมโหมดปิดทับซับเดิม" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect x='6' y='6' width='116' height='116' rx='28' fill='%2314141a'/%3E%3Crect x='34' y='24' width='22' height='78' rx='11' fill='%236366f1'/%3E%3Crect x='34' y='80' width='64' height='22' rx='11' fill='%2338bdf8'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg: #0c0c0f;
+      --surface: #141418;
+      --surface-2: #1b1b21;
+      --border: #26262f;
+      --border-hover: #363644;
+      --text: #f4f4f6;
+      --muted: #9898a6;
+      --subtle: #686876;
+      --indigo: #4f46e5;
+      --sky: #0ea5e9;
+      --green: #22c55e;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+
+    body {
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: "Tahoma", "Leelawadee UI", "Segoe UI", -apple-system, sans-serif;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    .container {
+      width: 100%;
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* ── Navbar ─────────────────────────────────────────────────────────── */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(12, 12, 15, 0.82);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav {
+      height: 64px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 18px;
+      letter-spacing: -0.2px;
+    }
+
+    .brand-ver {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    .nav-links a:hover { color: var(--text); }
+
+    .nav-cta {
+      padding: 8px 16px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 700;
+      color: #fff;
+      background: linear-gradient(90deg, var(--indigo), var(--sky));
+      transition: opacity 0.15s;
+    }
+
+    .nav-cta:hover { opacity: 0.9; }
+
+    /* ── Hero ───────────────────────────────────────────────────────────── */
+    .hero {
+      padding: 72px 0 56px;
+      display: grid;
+      grid-template-columns: 1.08fr 0.92fr;
+      gap: 44px;
+      align-items: center;
+    }
+
+    .pill-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: #c7d2fe;
+      background: rgba(79, 70, 229, 0.14);
+      border: 1px solid rgba(99, 102, 241, 0.35);
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-bottom: 18px;
+    }
+
+    .hero h1 {
+      font-size: clamp(28px, 4vw, 42px);
+      line-height: 1.25;
+      font-weight: 700;
+      letter-spacing: -0.4px;
+      margin-bottom: 16px;
+    }
+
+    .hero p {
+      font-size: 15px;
+      color: var(--muted);
+      margin-bottom: 28px;
+      max-width: 480px;
+    }
+
+    .cta-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 13px 22px;
+      border-radius: 10px;
+      font-size: 14.5px;
+      font-weight: 700;
+      color: #fff;
+      background: linear-gradient(90deg, var(--indigo), var(--sky));
+      border: none;
+      cursor: pointer;
+      transition: transform 0.12s, opacity 0.15s;
+    }
+
+    .btn-primary:hover { opacity: 0.92; transform: translateY(-1px); }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 13px 18px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+
+    .btn-secondary:hover {
+      background: var(--surface-2);
+      border-color: var(--border-hover);
+    }
+
+    .meta-notes {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      font-size: 12px;
+      color: var(--subtle);
+    }
+
+    /* ── Interactive App Preview Card ───────────────────────────────────── */
+    .preview-shell {
+      background: #17171b;
+      border: 1px solid #2b2b34;
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+
+    .win-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+      font-size: 12.5px;
+    }
+
+    .status-line {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 600;
+      color: #e4e4e7;
+    }
+
+    .dot-green {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+    }
+
+    .seg-track {
+      display: inline-flex;
+      background: #101014;
+      border: 1px solid #282830;
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: #8a8a96;
+      font-family: inherit;
+      font-size: 12px;
+      padding: 5px 12px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+
+    .seg-btn.active {
+      background: #2b2b34;
+      color: #fff;
+      font-weight: 700;
+    }
+
+    .mock-start {
+      width: 100%;
+      padding: 11px;
+      border-radius: 8px;
+      border: none;
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 700;
+      color: #fff;
+      background: linear-gradient(90deg, var(--indigo), var(--sky));
+      margin-bottom: 10px;
+      cursor: pointer;
+    }
+
+    .mock-tools {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .mock-tool {
+      background: #232329;
+      border: 1px solid #32323b;
+      color: #e4e4e7;
+      border-radius: 7px;
+      padding: 7px;
+      font-size: 12px;
+      text-align: center;
+    }
+
+    .mock-cinema {
+      position: relative;
+      height: 150px;
+      border-radius: 9px;
+      overflow: hidden;
+      background: radial-gradient(circle at 35% 30%, #23293a 0%, #0d1018 75%);
+      border: 1px solid #2b2b34;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+
+    .mock-orig {
+      position: absolute;
+      bottom: 18px;
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.45);
+      text-align: center;
+      width: 88%;
+    }
+
+    .mock-overlay {
+      position: relative;
+      z-index: 2;
+      padding: 8px 16px;
+      border-radius: 8px;
+      color: #fff;
+      font-weight: 700;
+      font-size: 15px;
+      text-align: center;
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
+      background: rgba(0, 0, 0, 0.72);
+      transition: all 0.2s;
+    }
+
+    .mock-overlay.cover {
+      width: 96%;
+      background: rgba(0, 0, 0, 1);
+      padding: 11px 16px;
+    }
+
+    .mock-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .mock-controls label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+
+    /* ── Sections ───────────────────────────────────────────────────────── */
+    section { padding: 56px 0; }
+    .sec-head { margin-bottom: 32px; }
+    .sec-head h2 { font-size: 24px; font-weight: 700; margin-bottom: 6px; }
+    .sec-head p { font-size: 14px; color: var(--muted); }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      transition: border-color 0.15s;
+    }
+
+    .card:hover { border-color: var(--border-hover); }
+
+    .card-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 14px;
+      color: #93c5fd;
+    }
+
+    .card h3 { font-size: 15px; font-weight: 700; margin-bottom: 6px; }
+    .card p { font-size: 13px; color: var(--muted); line-height: 1.6; }
+
+    /* ── Steps ──────────────────────────────────────────────────────────── */
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+    }
+
+    .step-num {
+      font-size: 12px;
+      font-weight: 700;
+      color: #38bdf8;
+      margin-bottom: 8px;
+    }
+
+    .code-inline {
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      background: #101014;
+      border: 1px solid var(--border);
+      padding: 2px 6px;
+      border-radius: 5px;
+      color: #e4e4e7;
+    }
+
+    /* ── FAQ ────────────────────────────────────────────────────────────── */
+    .faq-list { display: flex; flex-direction: column; gap: 10px; }
+
+    details {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 18px;
+    }
+
+    summary {
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 14px;
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    summary::after {
+      content: "+";
+      color: var(--muted);
+      font-size: 18px;
+      font-weight: 400;
+    }
+
+    details[open] summary::after { content: "−"; }
+    details p {
+      margin-top: 10px;
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.65;
+    }
+
+    /* ── Footer ─────────────────────────────────────────────────────────── */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 28px 0 36px;
+      margin-top: 32px;
+      font-size: 12.5px;
+      color: var(--subtle);
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    @media (max-width: 860px) {
+      .hero { grid-template-columns: 1fr; padding-top: 44px; }
+      .grid-3, .steps { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- ── Navbar ──────────────────────────────────────────────────────────── -->
+  <header>
+    <div class="container nav">
+      <a href="#" class="brand">
+        <svg width="26" height="26" viewBox="0 0 128 128" aria-hidden="true">
+          <defs>
+            <linearGradient id="nv" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#818cf8"/><stop offset="100%" stop-color="#4f46e5"/></linearGradient>
+            <linearGradient id="nh" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#22d3ee"/></linearGradient>
+          </defs>
+          <rect x="6" y="6" width="116" height="116" rx="28" fill="#18181f" stroke="#312e81" stroke-width="3"/>
+          <rect x="34" y="24" width="22" height="78" rx="11" fill="url(#nv)"/>
+          <rect x="34" y="80" width="64" height="22" rx="11" fill="url(#nh)"/>
+        </svg>
+        <span>Luma</span>
+        <span class="brand-ver">v1.0</span>
+      </a>
+
+      <nav class="nav-links">
+        <a href="#features">ฟีเจอร์</a>
+        <a href="#quickstart">วิธีใช้งาน</a>
+        <a href="#faq">คำถามที่พบบ่อย</a>
+      </nav>
+
+      <a id="navDownloadBtn" class="nav-cta" href="#" target="_blank" rel="noopener">ดาวน์โหลดฟรี</a>
+    </div>
+  </header>
+
+  <main class="container">
+
+    <!-- ── Hero Section ──────────────────────────────────────────────────── -->
+    <section class="hero">
+      <div>
+        <div class="pill-tag">Windows 11 · Portable .exe · ไม่ต้องลง Python</div>
+        <h1>แปลซับหนังแบบเรียลไทม์<br/>เบา ไว และเป็นธรรมชาติ</h1>
+        <p>
+          Luma จับซับบนหน้าจอด้วย Windows OCR บน CPU แล้วแปลเป็นภาษาไทยอย่างสละสลวยด้วย
+          Gemini AI หรือ Local Ollama แสดงผลผ่าน Overlay คลิกทะลุที่ซ่อนตัวเองจากการแคปจอ
+        </p>
+
+        <div class="cta-group">
+          <a id="heroDownloadBtn" class="btn-primary" href="#" target="_blank" rel="noopener">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            ดาวน์โหลด Luma.exe (Windows 11)
+          </a>
+
+          <a id="sourceDownloadBtn" class="btn-secondary" href="#" target="_blank" rel="noopener">
+            ดูซอร์สโค้ดบน GitHub
+          </a>
+        </div>
+
+        <div class="meta-notes">
+          <span>เวอร์ชัน 1.0</span>
+          <span>•</span>
+          <span>ขนาด ~80 MB (ไฟล์เดียวจบ)</span>
+          <span>•</span>
+          <span>รองรับ EN / JA / KO / ZH</span>
+        </div>
+      </div>
+
+      <!-- Interactive App Preview -->
+      <div class="preview-shell">
+        <div class="win-bar">
+          <div class="status-line">
+            <span class="dot-green"></span>
+            <span>พร้อมแปล</span>
+          </div>
+          <div class="seg-track">
+            <button class="seg-btn active" id="pGemini">Gemini</button>
+            <button class="seg-btn" id="pLocal">Local</button>
+          </div>
+        </div>
+
+        <button class="mock-start" id="nextSampleBtn">ลองเปลี่ยนประโยคตัวอย่าง</button>
+
+        <div class="mock-tools">
+          <div class="mock-tool">กรอบซับ</div>
+          <div class="mock-tool">ย้ายซับ</div>
+          <div class="mock-tool">ทดสอบ</div>
+        </div>
+
+        <div class="mock-cinema">
+          <div class="mock-orig" id="sampleOrig">We don't have much time left. Trust me on this.</div>
+          <div class="mock-overlay" id="sampleTh">เราเหลือเวลาไม่มากแล้ว เชื่อใจฉันเถอะนะ</div>
+        </div>
+
+        <div class="mock-controls">
+          <label>
+            <input type="checkbox" id="coverToggle" />
+            <span>ปิดทับซับเดิมเต็มกรอบ (Cover Mode)</span>
+          </label>
+          <span id="providerHint">gemini-3.5-flash-lite</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Features Section ──────────────────────────────────────────────── -->
+    <section id="features">
+      <div class="sec-head">
+        <h2>ออกแบบมาเพื่อการดูหนังจริงๆ</h2>
+        <p>ครบทุกฟังก์ชันสำคัญในการแปลซับสด โดยไม่กินสเปกเครื่องและไม่บังการคลิก</p>
+      </div>
+
+      <div class="grid-3">
+        <div class="card">
+          <div class="card-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><line x1="7" y1="15" x2="17" y2="15"/></svg>
+          </div>
+          <h3>คลิกทะลุ &amp; ปิดทับซับเดิม</h3>
+          <p>ใช้ Windows API ซ่อนกล่องซับไทยจากการแคปจอ ทำให้เปิด Cover Mode พื้นหลังดำทึบ 100% ปิดซับเก่าได้มิดโดยยังอ่านซับเดิมทะลุได้</p>
+        </div>
+
+        <div class="card">
+          <div class="card-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          </div>
+          <h3>ประหยัด API สูงสุด</h3>
+          <p>ตรวจจับความต่างพิกเซลด้วย NumPy, Debounce, Fuzzy Matching กัน OCR อ่านเพี้ยน, RAM Cache และโหมด ไว / สมดุล / ประหยัด</p>
+        </div>
+
+        <div class="card">
+          <div class="card-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a10 10 0 1 0 10 10"/><path d="M12 6v6l4 2"/></svg>
+          </div>
+          <h3>Gemini Cloud &amp; Local Ollama</h3>
+          <p>สลับใช้งานได้ระหว่าง Gemini API ที่แปลสละสลวย หรือ Local AI ผ่าน Ollama ที่ใช้งานฟรีไม่จำกัดและไม่ต้องต่ออินเทอร์เน็ต</p>
+        </div>
+
+        <div class="card">
+          <div class="card-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          </div>
+          <h3>จำบริบท + 4 โทนแนวหนัง</h3>
+          <p>จดจำ 3 ประโยคก่อนหน้าให้สรรพนามต่อเนื่อง พร้อมเลือกโทน ทั่วไป / พีเรียดย้อนยุค / อนิเมะ / ดิบ-แอ็กชัน ให้ตรงอารมณ์เรื่อง</p>
+        </div>
+
+        <div class="card">
+          <div class="card-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          </div>
+          <h3>ปรับแต่งซับได้อิสระ</h3>
+          <p>เลือกฟอนต์ที่มีในเครื่อง Windows, สีตัวอักษร, ขอบ, ความโค้งกล่อง, ลากย้ายกล่องซับด้วยเมาส์ และจำทุกค่าไว้ให้อัตโนมัติ</p>
+        </div>
+
+        <div class="card">
+          <div class="card-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M6 12h12"/></svg>
+          </div>
+          <h3>คีย์ลัดเต็มจอ (Global Hotkeys)</h3>
+          <p>กด <span class="code-inline">Ctrl+Alt+S</span> เพื่อเริ่ม/หยุดแปล และ <span class="code-inline">Ctrl+Alt+H</span> เพื่อซ่อนซับชั่วคราวโดยไม่ต้องสลับหน้าต่างออกจากหนัง</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Quick Start ───────────────────────────────────────────────────── -->
+    <section id="quickstart">
+      <div class="sec-head">
+        <h2>เริ่มต้นใช้งานใน 3 ขั้นตอน</h2>
+        <p>ไม่ต้องติดตั้ง Python ไม่ต้องตั้งค่าซับซ้อน โหลดแล้วเปิดใช้ได้เลย</p>
+      </div>
+
+      <div class="steps">
+        <div class="card">
+          <div class="step-num">STEP 01</div>
+          <h3>ดาวน์โหลดและเปิด Luma.exe</h3>
+          <p>โหลดไฟล์ <span class="code-inline">Luma.exe</span> ไปวางหน้า Desktop แล้วดับเบิลคลิกเปิดใช้งานได้เลย (หาก Windows เตือน SmartScreen ให้กด More info → Run anyway)</p>
+        </div>
+
+        <div class="card">
+          <div class="step-num">STEP 02</div>
+          <h3>ตั้งค่า AI ที่ต้องการ</h3>
+          <p>กดไอคอนรูปกุญแจมุมขวาบนเพื่อวาง Gemini API Key จาก Google AI Studio หรือสลับเป็น <span class="code-inline">Local</span> เพื่อใช้โมเดลใน Ollama ฟรี</p>
+        </div>
+
+        <div class="card">
+          <div class="step-num">STEP 03</div>
+          <h3>ลากกรอบซับแล้วกดเริ่มแปล</h3>
+          <p>กดปุ่ม <span class="code-inline">กรอบซับ</span> ลากครอบบริเวณที่ซับขึ้น (แนะนำสูงพอ 2 บรรทัด) เลือกภาษาต้นฉบับ แล้วกด <span class="code-inline">เริ่มแปลซับ</span> ได้เลย</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── FAQ ───────────────────────────────────────────────────────────── -->
+    <section id="faq">
+      <div class="sec-head">
+        <h2>คำถามที่พบบ่อย &amp; แก้ปัญหาเบื้องต้น</h2>
+      </div>
+
+      <div class="faq-list">
+        <details>
+          <summary>แคปหน้าจอใน Chrome / Edge แล้วขึ้นเตือนจอดำ (ติด DRM) ทำยังไง?</summary>
+          <p>ไปที่การตั้งค่าของเบราว์เซอร์ (<span class="code-inline">chrome://settings/system</span> หรือ <span class="code-inline">edge://settings/system</span>) แล้วปิดตัวเลือก <strong>Use graphics / hardware acceleration when available</strong> จากนั้นรีสตาร์ตเบราว์เซอร์ 1 ครั้งครับ</p>
+        </details>
+
+        <details>
+          <summary>แปลภาษาญี่ปุ่น เกาหลี หรือจีนไม่ได้ ต้องทำยังไง?</summary>
+          <p>Luma ใช้ Windows Media OCR ในเครื่อง จึงต้องติดตั้งชุดภาษานั้นใน Windows 11 ก่อน โดยไปที่ <strong>Settings → Time &amp; language → Language &amp; region → Add a language</strong> แล้วเพิ่มภาษาที่ต้องการครับ</p>
+        </details>
+
+        <details>
+          <summary>อยากใช้แบบ Local AI ฟรีไม่จำกัดครั้งต้องลงอะไรเพิ่ม?</summary>
+          <p>ติดตั้ง <strong>Ollama</strong> จาก <span class="code-inline">ollama.com</span> แล้วเปิด PowerShell รันคำสั่ง <span class="code-inline">ollama pull qwen2.5:7b</span> (หรือ <span class="code-inline">qwen2.5:3b</span> สำหรับการ์ดจอเล็ก) จากนั้นสลับตัวเลือกใน Luma เป็น <strong>Local</strong> ได้เลยครับ</p>
+        </details>
+
+        <details>
+          <summary>วิธีถอนการติดตั้ง Luma</summary>
+          <p>Luma เป็นโปรแกรมแบบ Portable ไม่ทิ้งไฟล์ขยะในระบบ เพียงปิดโปรแกรมแล้วลบไฟล์ <span class="code-inline">Luma.exe</span>, <span class="code-inline">.env</span> และ <span class="code-inline">settings.json</span> ทิ้งได้เลยครับ</p>
+        </details>
+      </div>
+    </section>
+
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <span>Luma v1.0 · Made by achira2028</span>
+      <span>Real-time Movie Subtitle Translator for Windows 11</span>
+    </div>
+  </footer>
+
+  <script>
+    // =========================================================================
+    // ตั้งค่าลิงก์ดาวน์โหลดที่นี่ (เปลี่ยนเป็นลิงก์ GitHub Releases เพื่อโหลดทันที 1 คลิก)
+    // ตัวอย่าง GitHub Releases:
+    //   "https://github.com/achira2028/luma/releases/latest/download/Luma.exe"
+    // =========================================================================
+    const DOWNLOAD_URL = "https://github.com/achira2028/luma/releases/latest/download/Luma.exe";
+    const SOURCE_URL   = "https://github.com/achira2028/luma";
+
+    document.getElementById("navDownloadBtn").href = DOWNLOAD_URL;
+    document.getElementById("heroDownloadBtn").href = DOWNLOAD_URL;
+    document.getElementById("sourceDownloadBtn").href = SOURCE_URL;
+
+    // Interactive preview logic
+    const samples = [
+      { orig: "We don't have much time left. Trust me on this.", th: "เราเหลือเวลาไม่มากแล้ว เชื่อใจฉันเถอะนะ" },
+      { orig: "If we miss this train, it's all over.", th: "ถ้าเราตกรถไฟขบวนนี้ ทุกอย่างก็จบกัน" },
+      { orig: "もう時間がない。俺を信じてくれ。", th: "ไม่มีเวลาแล้ว เชื่อใจฉันเถอะ" },
+      { orig: "시간이 별로 없어. 나만 믿어.", th: "เวลาเหลือไม่มากแล้ว เชื่อใจฉันก็พอ" }
+    ];
+    let idx = 0;
+    const origEl = document.getElementById("sampleOrig");
+    const thEl = document.getElementById("sampleTh");
+    const coverToggle = document.getElementById("coverToggle");
+    const pGemini = document.getElementById("pGemini");
+    const pLocal = document.getElementById("pLocal");
+    const providerHint = document.getElementById("providerHint");
+
+    document.getElementById("nextSampleBtn").addEventListener("click", () => {
+      idx = (idx + 1) % samples.length;
+      origEl.textContent = samples[idx].orig;
+      thEl.textContent = samples[idx].th;
+    });
+
+    coverToggle.addEventListener("change", () => {
+      thEl.classList.toggle("cover", coverToggle.checked);
+    });
+
+    pGemini.addEventListener("click", () => {
+      pGemini.classList.add("active");
+      pLocal.classList.remove("active");
+      providerHint.textContent = "gemini-3.5-flash-lite";
+    });
+
+    pLocal.addEventListener("click", () => {
+      pLocal.classList.add("active");
+      pGemini.classList.remove("active");
+      providerHint.textContent = "Ollama · qwen2.5:7b";
+    });
+  </script>
+</body>
+</html>

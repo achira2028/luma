@@ -1,0 +1,208 @@
+"""Screen capture (mss), frame change detection (numpy), and Windows OCR (winocr)."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from dataclasses import dataclass
+from typing import Dict, Optional, Tuple
+
+import mss
+import numpy as np
+from PIL import Image
+
+try:
+    import winocr
+except ImportError:  # pragma: no cover - handled gracefully at runtime
+    winocr = None
+
+
+# Matches any Unicode letter (Latin, CJK, Japanese Kana, Korean Hangul, Thai, etc.)
+_LETTER_RE = re.compile(r"[^\W\d_]", re.UNICODE)
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+class OCREngineError(RuntimeError):
+    """Raised when Windows OCR cannot run (e.g. missing library or language pack)."""
+
+
+@dataclass
+class CaptureResult:
+    """Result of capturing a single frame from the target region."""
+
+    image: Image.Image
+    changed: bool
+    is_black_frame: bool
+    diff_score: float
+
+
+def is_valid_subtitle_text(text: str, min_length: int = 2) -> bool:
+    """Return True if OCR text is meaningful and not short noise or symbols-only."""
+    if not text:
+        return False
+    cleaned = _WHITESPACE_RE.sub(" ", text).strip()
+    if len(cleaned) < min_length:
+        return False
+    # Skip strings containing only symbols, punctuation, or stray digits
+    if not _LETTER_RE.search(cleaned):
+        return False
+    return True
+
+
+def normalize_ocr_text(text: str, lang: str = "en") -> str:
+    """Clean and normalize OCR text for consistent caching and translation."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    if lang.startswith(("ja", "zh")):
+        joined = "".join(lines)
+    else:
+        joined = " ".join(lines)
+    return _WHITESPACE_RE.sub(" ", joined).strip()
+
+
+class ScreenOCREngine:
+    """Captures a screen region with mss, detects pixel changes, and runs winocr."""
+
+    def __init__(
+        self,
+        diff_threshold: float = 2.5,
+        black_mean_threshold: float = 1.5,
+        black_max_threshold: int = 8,
+    ) -> None:
+        self.diff_threshold = diff_threshold
+        self.black_mean_threshold = black_mean_threshold
+        self.black_max_threshold = black_max_threshold
+
+        self._sct: Optional[mss.mss] = None
+        self._prev_gray: Optional[np.ndarray] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _ensure_sct(self) -> mss.mss:
+        if self._sct is None:
+            self._sct = mss.mss()
+        return self._sct
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        if self._loop is None or self._loop.is_closed():
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+        return self._loop
+
+    def reset(self) -> None:
+        """Reset cached frame state (call when starting or changing region)."""
+        self._prev_gray = None
+
+    def close(self) -> None:
+        """Release mss and asyncio loop resources."""
+        if self._sct is not None:
+            try:
+                self._sct.close()
+            except Exception:
+                pass
+            self._sct = None
+
+        if self._loop is not None and not self._loop.is_closed():
+            try:
+                self._loop.close()
+            except Exception:
+                pass
+            self._loop = None
+
+        self._prev_gray = None
+
+    def capture_region(self, region: Dict[str, int]) -> CaptureResult:
+        """Capture region via mss and compute grayscale change score with numpy.
+
+        Args:
+            region: Dictionary with physical pixel keys 'left', 'top', 'width', 'height'.
+        """
+        monitor = {
+            "left": int(region["left"]),
+            "top": int(region["top"]),
+            "width": max(1, int(region["width"])),
+            "height": max(1, int(region["height"])),
+        }
+
+        sct = self._ensure_sct()
+        raw = sct.grab(monitor)
+
+        # mss returns BGRA buffer
+        bgra = np.asarray(raw, dtype=np.uint8)
+        # Fast luminance grayscale conversion: 0.114*B + 0.587*G + 0.299*R
+        gray = (
+            0.114 * bgra[:, :, 0]
+            + 0.587 * bgra[:, :, 1]
+            + 0.299 * bgra[:, :, 2]
+        ).astype(np.uint8)
+
+        is_black = bool(
+            gray.max() <= self.black_max_threshold
+            and float(gray.mean()) <= self.black_mean_threshold
+        )
+
+        if self._prev_gray is None or self._prev_gray.shape != gray.shape:
+            changed = True
+            diff_score = 255.0
+        else:
+            diff = np.abs(gray.astype(np.int16) - self._prev_gray.astype(np.int16))
+            diff_score = float(np.mean(diff))
+            changed = diff_score >= self.diff_threshold
+
+        self._prev_gray = gray
+
+        # Convert BGRA to RGB PIL Image for winocr
+        pil_image = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        return CaptureResult(
+            image=pil_image,
+            changed=changed,
+            is_black_frame=is_black,
+            diff_score=diff_score,
+        )
+
+    def run_ocr(self, image: Image.Image, lang: str = "en") -> str:
+        """Run Windows Media OCR on a PIL image and return normalized text."""
+        if winocr is None:
+            raise OCREngineError(
+                "ไม่พบไลบรารี winocr กรุณาติดตั้งด้วยคำสั่ง: pip install winocr"
+            )
+
+        loop = self._ensure_loop()
+        try:
+            result = loop.run_until_complete(winocr.recognize_pil(image, lang))
+        except Exception as exc:
+            err_msg = str(exc)
+            if "language" in err_msg.lower() or "not supported" in err_msg.lower():
+                raise OCREngineError(
+                    f"Windows ยังไม่ได้ติดตั้ง Language Pack สำหรับภาษา '{lang}' "
+                    "(ไปที่ Settings > Time & language > Language & region เพื่อเพิ่มภาษา)"
+                ) from exc
+            raise OCREngineError(f"OCR ล้มเหลว ({lang}): {err_msg}") from exc
+
+        extracted = self._extract_text(result)
+        return normalize_ocr_text(extracted, lang=lang)
+
+    @staticmethod
+    def _extract_text(ocr_result: object) -> str:
+        """Extract text cleanly from winocr result (supports dict or object API)."""
+        if ocr_result is None:
+            return ""
+        if isinstance(ocr_result, dict):
+            lines = ocr_result.get("lines")
+            if isinstance(lines, list) and lines:
+                parts = []
+                for line in lines:
+                    if isinstance(line, dict) and line.get("text"):
+                        parts.append(str(line["text"]))
+                if parts:
+                    return "\n".join(parts)
+            return str(ocr_result.get("text", "") or "")
+
+        # Object-style response fallback
+        lines_attr = getattr(ocr_result, "lines", None)
+        if lines_attr:
+            parts = [str(getattr(line, "text", "")) for line in lines_attr]
+            parts = [p for p in parts if p]
+            if parts:
+                return "\n".join(parts)
+        return str(getattr(ocr_result, "text", "") or "")

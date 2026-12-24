@@ -1,0 +1,377 @@
+"""Subtitle translators (Gemini Cloud & Local Ollama) with debounce, fuzzy matching, rolling context & cache."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections import OrderedDict, deque
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Deque, Dict, Optional, Tuple
+
+from dotenv import load_dotenv, set_key
+from google import genai
+
+
+def get_app_dir() -> Path:
+    """Return the directory containing the .exe (when frozen) or source files."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def get_env_path() -> Path:
+    """Return the .env file path next to the executable or project root."""
+    return get_app_dir() / ".env"
+
+
+def save_api_key(api_key: str, env_path: Optional[str] = None) -> Path:
+    """Save GEMINI_API_KEY into .env next to the app and return the file path."""
+    target = Path(env_path) if env_path else get_env_path()
+    if not target.exists():
+        target.write_text("", encoding="utf-8")
+    set_key(str(target), "GEMINI_API_KEY", api_key.strip(), quote_mode="never")
+    return target
+
+
+BASE_SYSTEM_PROMPT = (
+    "แปลบทพูดในภาพยนตร์หรือซีรีส์นี้เป็นภาษาไทยให้เป็นธรรมชาติ สละสลวย "
+    "เหมือนซับไตเติลหนังมืออาชีพ กระชับอ่านทัน ตอบเฉพาะคำแปลเท่านั้น ไม่ต้องอธิบายเพิ่มเติม"
+)
+
+TONE_PRESETS: Dict[str, Dict[str, str]] = {
+    "general": {
+        "label": "ทั่วไป (ซีรีส์/หนัง)",
+        "instruction": BASE_SYSTEM_PROMPT,
+    },
+    "period": {
+        "label": "พีเรียด / ย้อนยุค",
+        "instruction": (
+            BASE_SYSTEM_PROMPT
+            + " ใช้สำนวนและสรรพนามแบบละครย้อนยุค/จีน-เกาหลีโบราณให้เหมาะสม (เช่น ข้า, เจ้า, ท่าน, ใต้เท้า, ฝ่าบาท, ขอรับ/เพคะ)"
+        ),
+    },
+    "anime": {
+        "label": "อนิเมะ / คอมเมดี้",
+        "instruction": (
+            BASE_SYSTEM_PROMPT
+            + " ใช้ภาษาพูดแบบอนิเมะ/วัยรุ่นที่สนุก กระชับ ตรงอารมณ์ตัวละคร ไม่แข็งเป็นทางการ"
+        ),
+    },
+    "raw": {
+        "label": "ดิบ / แอ็กชัน (หยาบ-ถึงอารมณ์)",
+        "instruction": (
+            BASE_SYSTEM_PROMPT
+            + " ใช้ภาษาพูดแบบดิบเถื่อนถึงอารมณ์เหมือนซับหนังแอ็กชัน/แก๊งสเตอร์เรต R ในโรงหนัง "
+            "ใช้สรรพนามกันเองและหยาบได้เต็มที่ตามอารมณ์ตัวละคร (เช่น กู, มึง, ไอ้, แม่ง) "
+            "หากต้นฉบับมีคำสบถหรือด่าทอ ให้แปลเป็นคำสบถภาษาไทยที่หนักและตรงอารมณ์จริง (เช่น เชี่ย, เหี้ย, สัตว์, ชิบหาย, ไอ้เวร, ไอ้ระยำ) "
+            "ห้ามเกลาให้สุภาพหรือลดความแรงของคำพูดเด็ดขาด"
+        ),
+    },
+}
+
+# Fastest, lowest-cost current model for high-frequency real-time subtitle translation
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
+DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
+
+LANGUAGE_NAMES = {
+    "en": "English",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "zh-Hans": "Simplified Chinese",
+    "zh-Hant": "Traditional Chinese",
+}
+
+# Speed vs Economy presets
+TRANSLATION_MODES: Dict[str, Dict[str, object]] = {
+    "fast": {
+        "label": "ไว (Fast)",
+        "debounce_sec": 0.15,
+        "ocr_interval_sec": 0.15,
+        "poll_ms": 80,
+        "fuzzy_ratio": 0.92,
+    },
+    "balanced": {
+        "label": "สมดุล (Balanced)",
+        "debounce_sec": 0.25,
+        "ocr_interval_sec": 0.22,
+        "poll_ms": 100,
+        "fuzzy_ratio": 0.88,
+    },
+    "economy": {
+        "label": "ประหยัด (Economy)",
+        "debounce_sec": 0.40,
+        "ocr_interval_sec": 0.35,
+        "poll_ms": 140,
+        "fuzzy_ratio": 0.82,
+    },
+}
+
+
+def is_similar_text(a: str, b: str, threshold: float = 0.88) -> bool:
+    """Return True if two OCR strings are identical or fuzzy-similar above threshold."""
+    if a == b:
+        return True
+    if not a or not b:
+        return False
+    if min(len(a), len(b)) < 8:
+        return False
+    return SequenceMatcher(None, a.lower(), b.lower()).ratio() >= threshold
+
+
+class TranslatorConfigError(RuntimeError):
+    """Raised when translator configuration (e.g. API key) is missing or invalid."""
+
+
+class TranslatorAPIError(RuntimeError):
+    """Raised when the translation backend call fails."""
+
+
+class SubtitleDebouncer:
+    """Waits until OCR text stays stable (fuzzy-aware) for `delay_seconds` before emitting."""
+
+    def __init__(self, delay_seconds: float = 0.25, fuzzy_threshold: float = 0.88) -> None:
+        self.delay_seconds = delay_seconds
+        self.fuzzy_threshold = fuzzy_threshold
+        self._pending_text: Optional[str] = None
+        self._pending_since: float = 0.0
+        self._last_emitted: Optional[str] = None
+
+    def set_config(self, delay_seconds: float, fuzzy_threshold: float) -> None:
+        self.delay_seconds = delay_seconds
+        self.fuzzy_threshold = fuzzy_threshold
+
+    def reset(self) -> None:
+        self._pending_text = None
+        self._pending_since = 0.0
+        self._last_emitted = None
+
+    def update(self, text: str, now: Optional[float] = None) -> Optional[str]:
+        current_time = time.monotonic() if now is None else now
+
+        if self._pending_text is None or not is_similar_text(
+            text, self._pending_text, self.fuzzy_threshold
+        ):
+            self._pending_text = text
+            self._pending_since = current_time
+            return None
+
+        if self._last_emitted is not None and is_similar_text(
+            self._pending_text, self._last_emitted, self.fuzzy_threshold
+        ):
+            return None
+
+        if (current_time - self._pending_since) >= self.delay_seconds:
+            self._last_emitted = self._pending_text
+            return self._last_emitted
+
+        return None
+
+
+class _BaseSubtitleTranslator:
+    """Shared LRU cache, rolling 3-line dialogue context, and prompt builder."""
+
+    def __init__(
+        self,
+        max_cache_size: int = 2000,
+        context_window: int = 3,
+        tone: str = "general",
+    ) -> None:
+        self.max_cache_size = max_cache_size
+        self.tone = tone if tone in TONE_PRESETS else "general"
+        self._cache: OrderedDict[Tuple[str, str, str], str] = OrderedDict()
+        self._history: Deque[Tuple[str, str]] = deque(maxlen=max(0, context_window))
+        self.api_call_count: int = 0
+        self.cache_hit_count: int = 0
+
+    def set_tone(self, tone: str) -> None:
+        if tone in TONE_PRESETS:
+            self.tone = tone
+
+    def clear_cache(self) -> None:
+        self._cache.clear()
+
+    def clear_context(self) -> None:
+        self._history.clear()
+
+    def _system_instruction(self) -> str:
+        return TONE_PRESETS.get(self.tone, TONE_PRESETS["general"])["instruction"]
+
+    def _record_history(self, source: str, translated: str) -> None:
+        if not source or not translated:
+            return
+        if self._history and self._history[-1][0] == source:
+            return
+        self._history.append((source, translated))
+
+    def _build_prompt(self, cleaned: str, source_lang: str) -> str:
+        lang_label = LANGUAGE_NAMES.get(source_lang, source_lang)
+        if self._history:
+            ctx_lines = "\n".join(f"- {orig} => {th}" for orig, th in self._history)
+            return (
+                f"ภาษาต้นฉบับ: {lang_label}\n"
+                f"บริบทก่อนหน้า (ใช้อ้างอิงสรรพนามและน้ำเสียงเท่านั้น ห้ามแปลซ้ำ):\n{ctx_lines}\n\n"
+                f"บทพูดปัจจุบันที่ต้องแปล:\n{cleaned}"
+            )
+        return f"ภาษาต้นฉบับ: {lang_label}\nบทพูด:\n{cleaned}"
+
+    def _call_backend(self, prompt: str, system_instruction: str) -> str:
+        raise NotImplementedError
+
+    def translate(self, text: str, source_lang: str = "en") -> Tuple[str, bool]:
+        cleaned = text.strip()
+        if not cleaned:
+            return "", True
+
+        cache_key = (source_lang, self.tone, cleaned)
+        if cache_key in self._cache:
+            self._cache.move_to_end(cache_key)
+            self.cache_hit_count += 1
+            cached_val = self._cache[cache_key]
+            self._record_history(cleaned, cached_val)
+            return cached_val, True
+
+        prompt = self._build_prompt(cleaned, source_lang)
+        translated = self._call_backend(prompt, self._system_instruction()).strip()
+        self.api_call_count += 1
+
+        if translated:
+            self._cache[cache_key] = translated
+            self._cache.move_to_end(cache_key)
+            if len(self._cache) > self.max_cache_size:
+                self._cache.popitem(last=False)
+            self._record_history(cleaned, translated)
+
+        return translated, False
+
+
+class GeminiTranslator(_BaseSubtitleTranslator):
+    """Translates subtitle lines using Google Gemini API (google-genai)."""
+
+    def __init__(
+        self,
+        env_path: Optional[str] = None,
+        model_name: Optional[str] = None,
+        max_cache_size: int = 2000,
+        timeout_seconds: float = 25.0,
+        context_window: int = 3,
+        tone: str = "general",
+    ) -> None:
+        super().__init__(
+            max_cache_size=max_cache_size,
+            context_window=context_window,
+            tone=tone,
+        )
+        resolved_env = Path(env_path) if env_path else get_env_path()
+        load_dotenv(dotenv_path=resolved_env, override=True)
+
+        api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+        if not api_key or api_key == "your_api_key_here":
+            raise TranslatorConfigError(
+                "ไม่พบ GEMINI_API_KEY ในไฟล์ .env กรุณากดปุ่มไอคอนกุญแจเพื่อใส่ API Key ของคุณ"
+            )
+
+        self.model_name = (
+            model_name
+            or (os.getenv("GEMINI_MODEL") or "").strip()
+            or DEFAULT_MODEL
+        )
+        self.timeout_seconds = timeout_seconds
+        self._client = genai.Client(api_key=api_key)
+
+    def _call_backend(self, prompt: str, system_instruction: str) -> str:
+        try:
+            interaction = self._client.interactions.create(
+                model=self.model_name,
+                input=prompt,
+                system_instruction=system_instruction,
+                generation_config={
+                    "temperature": 0.2,
+                    "max_output_tokens": 512,
+                    "thinking_level": "minimal",
+                },
+                store=False,
+                timeout=self.timeout_seconds,
+            )
+        except Exception as exc:
+            raise TranslatorAPIError(self._format_api_error(exc)) from exc
+        return getattr(interaction, "output_text", None) or ""
+
+    @staticmethod
+    def _format_api_error(exc: Exception) -> str:
+        msg = str(exc).strip()
+        short_msg = msg if len(msg) <= 180 else msg[:180] + "..."
+        lower = msg.lower()
+        if any(tok in lower for tok in ("api_key", "api key", "401", "403", "unauthorized", "permission")):
+            return f"API Key ไม่ถูกต้องหรือไม่มีสิทธิ์ใช้งาน กรุณาตรวจสอบ GEMINI_API_KEY ({short_msg})"
+        if any(tok in lower for tok in ("429", "quota", "rate limit", "resource_exhausted")):
+            return f"เกินโควตาหรือ Rate Limit ของ Gemini API กรุณารอสักครู่ ({short_msg})"
+        if any(tok in lower for tok in ("connect", "timeout", "dns", "network", "name resolution", "getaddrinfo", "ssl", "certificate")):
+            return f"ไม่สามารถเชื่อมต่ออินเทอร์เน็ตหรือ Gemini API ได้ ({short_msg})"
+        return f"เกิดข้อผิดพลาดจาก Gemini API: {short_msg}"
+
+
+class OllamaTranslator(_BaseSubtitleTranslator):
+    """Translates subtitle lines locally via Ollama REST API (100% free & offline)."""
+
+    def __init__(
+        self,
+        model_name: str = DEFAULT_OLLAMA_MODEL,
+        base_url: str = DEFAULT_OLLAMA_URL,
+        max_cache_size: int = 2000,
+        timeout_seconds: float = 30.0,
+        context_window: int = 3,
+        tone: str = "general",
+    ) -> None:
+        super().__init__(
+            max_cache_size=max_cache_size,
+            context_window=context_window,
+            tone=tone,
+        )
+        self.model_name = (model_name or DEFAULT_OLLAMA_MODEL).strip()
+        self.base_url = (base_url or DEFAULT_OLLAMA_URL).strip().rstrip("/")
+        self.timeout_seconds = timeout_seconds
+
+    def _call_backend(self, prompt: str, system_instruction: str) -> str:
+        url = f"{self.base_url}/api/chat"
+        payload = {
+            "model": self.model_name,
+            "stream": False,
+            "options": {"temperature": 0.2, "num_predict": 256},
+            "messages": [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="ignore")[:140]
+            except Exception:
+                pass
+            if exc.code == 404:
+                raise TranslatorAPIError(
+                    f"ไม่พบโมเดล '{self.model_name}' ใน Ollama กรุณารัน: ollama pull {self.model_name}"
+                ) from exc
+            raise TranslatorAPIError(f"Ollama Error ({exc.code}): {detail or exc}") from exc
+        except Exception as exc:
+            raise TranslatorAPIError(
+                f"เชื่อมต่อ Ollama ({self.base_url}) ไม่ได้ — กรุณาเปิดโปรแกรม Ollama ก่อน ({exc})"
+            ) from exc
+
+        msg = body.get("message") or {}
+        return str(msg.get("content", "") or "")
