@@ -13,7 +13,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Deque, Dict, List, Optional, Tuple
 
-from dotenv import load_dotenv, set_key
+from dotenv import dotenv_values, load_dotenv, set_key
 from google import genai
 
 
@@ -36,6 +36,12 @@ def save_api_key(api_key: str, env_path: Optional[str] = None) -> Path:
         target.write_text("", encoding="utf-8")
     set_key(str(target), "GEMINI_API_KEY", api_key.strip(), quote_mode="never")
     return target
+
+
+def get_env_gemini_model() -> str:
+    """Return GEMINI_MODEL from .env (or the environment), or "" when it is not set."""
+    value = dotenv_values(get_env_path()).get("GEMINI_MODEL") or os.getenv("GEMINI_MODEL")
+    return (value or "").strip()
 
 
 BASE_SYSTEM_PROMPT = (

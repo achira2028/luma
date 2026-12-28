@@ -20,15 +20,17 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import (
     QAbstractNativeEventFilter,
+    QEvent,
     QPointF,
     QRect,
     QRectF,
     QSize,
     Qt,
     QThread,
+    QUrl,
     Signal,
 )
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -60,6 +62,7 @@ from PySide6.QtWidgets import (
 from capture_ocr import (
     OCREngineError,
     ScreenOCREngine,
+    is_ocr_language_available,
     is_valid_subtitle_text,
 )
 from overlay import SubtitleOverlay
@@ -81,6 +84,7 @@ from translator import (
     TranslatorConfigError,
     _BaseSubtitleTranslator,
     get_app_dir,
+    get_env_gemini_model,
     is_same_text,
     parse_glossary,
     save_api_key,
@@ -1291,12 +1295,10 @@ class ControlPanel(QMainWindow):
         self._subtitle_style: Dict[str, Any] = dict(DEFAULT_STYLE)
         self._provider: str = "gemini"  # "gemini" or "ollama"
         self._gemini_model: str = DEFAULT_MODEL
+        self._env_gemini_model: str = ""  # GEMINI_MODEL value last applied from .env
         self._ollama_model: str = DEFAULT_OLLAMA_MODEL
         self._ollama_url: str = DEFAULT_OLLAMA_URL
         self._glossary_text: str = ""
-        self._minimize_to_tray: bool = True
-        self._tray_notified: bool = False
-        self._force_quit: bool = False
         self._tray_icon: Optional[QSystemTrayIcon] = None
         self._overlay_hidden_by_hotkey: bool = False
         self._hotkeys_registered: bool = False
@@ -1320,18 +1322,43 @@ class ControlPanel(QMainWindow):
         self._init_ui()
         self._apply_styles()
         self._restore_saved_settings()
+        self._apply_env_model()
         self._populate_model_combo()
         self._refresh_preset_combo()
         self._update_glossary_button()
         self._update_history_button()
         self._init_system_tray()
         self._try_init_translator(show_dialog=False)
-        self.adjustSize()
+        self._refresh_language_notice()
+        self._fit_height()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         _enable_windows_dark_titlebar(int(self.winId()))
         self._register_global_hotkeys()
+
+    def _fit_height(self) -> None:
+        """Resize to fit the content. adjustSize() stops at 2/3 of the screen and squashes rows."""
+        layout = self.centralWidget().layout()
+        layout.activate()
+        self.layout().activate()  # refresh the window's minimum size so it can shrink again
+        height = layout.sizeHint().height()
+        if layout.hasHeightForWidth():
+            height = max(height, layout.totalHeightForWidth(self.width()))
+        screen = self.screen()
+        if screen is not None:
+            height = min(height, screen.availableGeometry().height() - 40)
+        self.resize(self.width(), height)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        # Re-check when the user comes back from installing a pack in Windows Settings
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+            and self._language_frame.isVisible()
+        ):
+            self._refresh_language_notice()
 
     def _init_ui(self) -> None:
         central = QWidget()
@@ -1678,7 +1705,30 @@ class ControlPanel(QMainWindow):
         self._last_th_label.hide()
         t_layout.addWidget(self._last_th_label)
         t_layout.addStretch()
+        self._transcript_box = transcript_box
         root.addWidget(transcript_box)
+
+        # ── Missing OCR Language Pack Strip ──────────────────────────────────
+        self._language_frame = QFrame()
+        self._language_frame.setObjectName("warningStrip")
+        l_layout = QVBoxLayout(self._language_frame)
+        l_layout.setContentsMargins(10, 7, 8, 8)
+        l_layout.setSpacing(6)
+
+        self._language_label = QLabel("")
+        self._language_label.setObjectName("warningText")
+        self._language_label.setWordWrap(True)
+        l_layout.addWidget(self._language_label)
+
+        self._language_btn = QPushButton("เปิดหน้าติดตั้งภาษาของ Windows")
+        self._language_btn.setObjectName("secondaryBtn")
+        self._language_btn.setFixedHeight(28)
+        self._language_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._language_btn.clicked.connect(self._open_language_settings)
+        l_layout.addWidget(self._language_btn)
+
+        self._language_frame.hide()
+        root.addWidget(self._language_frame)
 
         # ── Quiet Warning Strip ──────────────────────────────────────────────
         self._warning_frame = QFrame()
@@ -2216,7 +2266,7 @@ class ControlPanel(QMainWindow):
 
     def _switch_tab(self, tab_id: int) -> None:
         self._pages.setCurrentIndex(tab_id)
-        self.adjustSize()
+        self._fit_height()
 
     def _on_mode_seg_clicked(self, idx: int) -> None:
         codes = ("fast", "balanced", "economy")
@@ -2301,12 +2351,12 @@ class ControlPanel(QMainWindow):
             "tone": str(self._tone_combo.currentData()),
             "provider": self._provider,
             "gemini_model": self._gemini_model,
+            "env_gemini_model": self._env_gemini_model,
             "ollama_model": self._ollama_model,
             "ollama_url": self._ollama_url,
             "glossary": self._glossary_text,
             "bilingual_mode": bool(self._bilingual_mode),
             "region_presets": self._region_presets,
-            "minimize_to_tray": bool(self._minimize_to_tray),
             "font_size": int(self._font_slider.value()),
             "bg_opacity": int(self._opacity_slider.value()),
             "vertical_offset": int(self._offset_slider.value()),
@@ -2366,6 +2416,8 @@ class ControlPanel(QMainWindow):
             if isinstance(saved.get("gemini_model"), str) and saved["gemini_model"].strip():
                 model = saved["gemini_model"].strip()
                 self._gemini_model = RETIRED_GEMINI_MODELS.get(model, model)
+            if isinstance(saved.get("env_gemini_model"), str):
+                self._env_gemini_model = saved["env_gemini_model"]
             if isinstance(saved.get("ollama_model"), str) and saved["ollama_model"].strip():
                 self._ollama_model = saved["ollama_model"].strip()
             if isinstance(saved.get("ollama_url"), str) and saved["ollama_url"].strip():
@@ -2382,8 +2434,6 @@ class ControlPanel(QMainWindow):
                     for k, v in saved["region_presets"].items()
                     if isinstance(k, str) and isinstance(v, dict)
                 }
-            if isinstance(saved.get("minimize_to_tray"), bool):
-                self._minimize_to_tray = saved["minimize_to_tray"]
 
             if isinstance(saved.get("font_size"), int):
                 self._font_slider.setValue(saved["font_size"])
@@ -2429,6 +2479,30 @@ class ControlPanel(QMainWindow):
         finally:
             self._loading_settings = False
 
+    def _apply_env_model(self) -> None:
+        """Use GEMINI_MODEL when it was added or edited since last run; otherwise keep the UI choice."""
+        env_model = get_env_gemini_model()
+        if env_model and env_model != self._env_gemini_model:
+            self._gemini_model = RETIRED_GEMINI_MODELS.get(env_model, env_model)
+        self._env_gemini_model = env_model
+
+    def _refresh_language_notice(self) -> bool:
+        """Show or hide the missing-language strip; return True when OCR can read this language."""
+        available = is_ocr_language_available(str(self._lang_combo.currentData()))
+        if not available:
+            self._language_label.setText(
+                f"Windows ยังไม่มี OCR สำหรับ {self._lang_combo.currentText()} จึงยังแปลภาษานี้ไม่ได้ "
+                "กรุณาเพิ่มภาษานี้ใน Windows (หากเพิ่มแล้วยังเตือนอยู่ ให้ปิดแล้วเปิด Luma ใหม่)"
+            )
+        self._language_frame.setVisible(not available)
+        # Nothing can be translated without OCR, so give the strip this box's space
+        self._transcript_box.setVisible(available)
+        self._fit_height()
+        return available
+
+    def _open_language_settings(self) -> None:
+        QDesktopServices.openUrl(QUrl("ms-settings:regionlanguage"))
+
     def _toggle_preview(self, checked: bool) -> None:
         self._preview_active = checked
         if checked:
@@ -2447,7 +2521,7 @@ class ControlPanel(QMainWindow):
             self._warning_frame.show()
         else:
             self._warning_frame.hide()
-        self.adjustSize()
+        self._fit_height()
 
     def _update_api_key_state(self, configured: bool) -> None:
         if self._provider == "ollama":
@@ -2557,6 +2631,10 @@ class ControlPanel(QMainWindow):
             )
             return
 
+        if not self._refresh_language_notice():
+            QMessageBox.warning(self, "ยังไม่มี OCR ภาษานี้", self._language_label.text())
+            return
+
         if self._translator is None and not self._try_init_translator(show_dialog=True):
             return
 
@@ -2613,6 +2691,7 @@ class ControlPanel(QMainWindow):
                     lambda w=worker: self._cleanup_stopping_worker(w)
                 )
 
+        self._close_history_entry()
         self._overlay.clear_subtitle()
         self._reset_toggle_button()
         self._set_status_badge("Idle")
@@ -2638,8 +2717,18 @@ class ControlPanel(QMainWindow):
 
     def _on_worker_error(self, message: str) -> None:
         self._show_warning(message)
+        self._close_history_entry()
         self._overlay.clear_subtitle()
         QMessageBox.warning(self, "เกิดข้อผิดพลาดระหว่างทำงาน", message)
+
+    def _close_history_entry(self) -> None:
+        """Set the end time of the subtitle currently on screen, if it is still open."""
+        if self._session_start_mono is None or not self._subtitle_history:
+            return
+        last = self._subtitle_history[-1]
+        if last.get("end_sec") is None:
+            rel_sec = max(0.0, time.monotonic() - self._session_start_mono)
+            last["end_sec"] = max(float(last["start_sec"]) + 0.5, rel_sec)
 
     def _on_subtitle_ready(self, text: str, original_text: str = "") -> None:
         cleaned = (text or "").strip()
@@ -2650,9 +2739,7 @@ class ControlPanel(QMainWindow):
             if self._session_start_mono is None:
                 self._session_start_mono = now_mono
             rel_sec = max(0.0, now_mono - self._session_start_mono)
-            if self._subtitle_history and self._subtitle_history[-1].get("end_sec") is None:
-                prev_start = float(self._subtitle_history[-1]["start_sec"])
-                self._subtitle_history[-1]["end_sec"] = max(prev_start + 0.5, rel_sec)
+            self._close_history_entry()
             self._subtitle_history.append(
                 {
                     "start_sec": rel_sec,
@@ -2664,14 +2751,7 @@ class ControlPanel(QMainWindow):
             )
             self._update_history_button()
         else:
-            if (
-                self._session_start_mono is not None
-                and self._subtitle_history
-                and self._subtitle_history[-1].get("end_sec") is None
-            ):
-                rel_sec = max(0.0, now_mono - self._session_start_mono)
-                prev_start = float(self._subtitle_history[-1]["start_sec"])
-                self._subtitle_history[-1]["end_sec"] = max(prev_start + 0.5, rel_sec)
+            self._close_history_entry()
 
         if self._overlay_hidden_by_hotkey:
             self._overlay._text = cleaned
@@ -2692,8 +2772,12 @@ class ControlPanel(QMainWindow):
 
     def _on_language_changed(self) -> None:
         lang = str(self._lang_combo.currentData())
+        available = self._refresh_language_notice()
         if self._worker is not None:
-            self._worker.update_language(lang)
+            if available:
+                self._worker.update_language(lang)
+            else:
+                self._stop_translation()
         self._persist_settings()
 
     def _on_tone_changed(self) -> None:
@@ -2792,14 +2876,29 @@ class ControlPanel(QMainWindow):
         try:
             user32 = ctypes.windll.user32
             mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
-            user32.RegisterHotKey(None, HOTKEY_TOGGLE_TRANSLATE, mods, VK_S)
-            user32.RegisterHotKey(None, HOTKEY_TOGGLE_HIDE, mods, VK_H)
+            taken = [
+                name
+                for name, hotkey_id, key in (
+                    ("Ctrl+Alt+S", HOTKEY_TOGGLE_TRANSLATE, VK_S),
+                    ("Ctrl+Alt+H", HOTKEY_TOGGLE_HIDE, VK_H),
+                )
+                if not user32.RegisterHotKey(None, hotkey_id, mods, key)
+            ]
             self._hotkey_filter = _GlobalHotkeyFilter(
                 on_toggle_translate=self._toggle_translation,
                 on_toggle_hide=self._toggle_overlay_visibility,
             )
             app.installNativeEventFilter(self._hotkey_filter)
             self._hotkeys_registered = True
+            if taken:
+                message = (
+                    f"คีย์ลัด {', '.join(taken)} ใช้ไม่ได้ เพราะถูกโปรแกรมอื่นใช้อยู่ "
+                    "(หรือเปิด Luma ซ้อนกัน)"
+                )
+                # Keep an earlier warning, such as a missing API key, visible too
+                if not self._warning_frame.isHidden():
+                    message = f"{self._warning_label.text()}\n{message}"
+                self._show_warning(message)
         except Exception:
             self._hotkeys_registered = False
 
@@ -2872,12 +2971,6 @@ class ControlPanel(QMainWindow):
 
         menu.addSeparator()
 
-        self._tray_min_close_action = QAction("ย่อลงถาดเมื่อปิดหน้าต่าง", self)
-        self._tray_min_close_action.setCheckable(True)
-        self._tray_min_close_action.setChecked(self._minimize_to_tray)
-        self._tray_min_close_action.toggled.connect(self._on_minimize_to_tray_toggled)
-        menu.addAction(self._tray_min_close_action)
-
         quit_action = QAction("ออกจากโปรแกรม", self)
         quit_action.triggered.connect(self._quit_application)
         menu.addAction(quit_action)
@@ -2898,9 +2991,6 @@ class ControlPanel(QMainWindow):
         self._tray_hide_sub_action.blockSignals(True)
         self._tray_hide_sub_action.setChecked(self._overlay_hidden_by_hotkey)
         self._tray_hide_sub_action.blockSignals(False)
-        self._tray_min_close_action.blockSignals(True)
-        self._tray_min_close_action.setChecked(self._minimize_to_tray)
-        self._tray_min_close_action.blockSignals(False)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
@@ -2932,36 +3022,13 @@ class ControlPanel(QMainWindow):
         self.activateWindow()
         self._open_history_dialog()
 
-    def _on_minimize_to_tray_toggled(self, checked: bool) -> None:
-        self._minimize_to_tray = checked
-        self._persist_settings()
-
     def _quit_application(self) -> None:
-        self._force_quit = True
         self.close()
         app = QApplication.instance()
         if app is not None:
             app.quit()
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if (
-            not self._force_quit
-            and self._minimize_to_tray
-            and self._tray_icon is not None
-            and self._tray_icon.isVisible()
-        ):
-            event.ignore()
-            self.hide()
-            if not self._tray_notified:
-                self._tray_notified = True
-                self._tray_icon.showMessage(
-                    "Luma ย่อลงถาดระบบแล้ว",
-                    "โปรแกรมยังทำงานอยู่เบื้องหลัง คลิกไอคอนเพื่อเปิด หรือคลิกขวาเพื่อออก",
-                    QSystemTrayIcon.MessageIcon.Information,
-                    3000,
-                )
-            return
-
         self._unregister_global_hotkeys()
         self._stop_translation()
         for worker in list(self._stopping_workers):

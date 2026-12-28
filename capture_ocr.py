@@ -20,6 +20,9 @@ except ImportError:  # pragma: no cover - handled gracefully at runtime
 # Matches any Unicode letter (Latin, CJK, Japanese Kana, Korean Hangul, Thai, etc.)
 _LETTER_RE = re.compile(r"[^\W\d_]", re.UNICODE)
 _WHITESPACE_RE = re.compile(r"\s+")
+# Windows OCR separates Japanese/Chinese characters with spaces; match only those gaps
+_CJK = r"[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]"
+_CJK_GAP_RE = re.compile(rf"(?<={_CJK})\s+(?={_CJK})")
 
 
 class OCREngineError(RuntimeError):
@@ -55,11 +58,22 @@ def normalize_ocr_text(text: str, lang: str = "en") -> str:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return ""
+    joined = _WHITESPACE_RE.sub(" ", " ".join(lines)).strip()
     if lang.startswith(("ja", "zh")):
-        joined = "".join(lines)
-    else:
-        joined = " ".join(lines)
-    return _WHITESPACE_RE.sub(" ", joined).strip()
+        joined = _CJK_GAP_RE.sub("", joined)
+    return joined
+
+
+def is_ocr_language_available(lang: str) -> bool:
+    """Return False only when Windows confirms it has no OCR pack for this language."""
+    try:
+        from winrt.windows.globalization import Language
+        from winrt.windows.media.ocr import OcrEngine
+
+        return bool(OcrEngine.is_language_supported(Language(lang)))
+    except Exception:
+        # Can't tell: let run_ocr report the actual problem
+        return True
 
 
 class ScreenOCREngine:
@@ -79,14 +93,14 @@ class ScreenOCREngine:
         self.black_mean_threshold = black_mean_threshold
         self.black_max_threshold = black_max_threshold
 
-        self._sct: Optional[mss.mss] = None
+        self._sct: Optional[mss.MSS] = None
         self._last_ocr_gray: Optional[np.ndarray] = None
         self._latest_gray: Optional[np.ndarray] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
-    def _ensure_sct(self) -> mss.mss:
+    def _ensure_sct(self) -> mss.MSS:
         if self._sct is None:
-            self._sct = mss.mss()
+            self._sct = mss.MSS()
         return self._sct
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
