@@ -76,6 +76,14 @@ def is_ocr_language_available(lang: str) -> bool:
         return True
 
 
+def _has_local_change(high_diff: np.ndarray, tile: int = 16, min_pixels: int = 15) -> bool:
+    """Detect a change as small as one character ("7" -> "9"), which whole-frame averages miss."""
+    height, width = high_diff.shape
+    rows = np.add.reduceat(high_diff.astype(np.int32), np.arange(0, height, tile), axis=0)
+    tiles = np.add.reduceat(rows, np.arange(0, width, tile), axis=1)
+    return bool(tiles.max() >= min_pixels)
+
+
 class ScreenOCREngine:
     """Captures a screen region with mss, detects pixel changes, and runs winocr."""
 
@@ -169,10 +177,12 @@ class ScreenOCREngine:
         else:
             diff = np.abs(gray.astype(np.int16) - self._last_ocr_gray.astype(np.int16))
             diff_score = float(np.mean(diff))
-            high_diff_ratio = float(np.mean(diff >= self.pixel_diff_threshold))
+            high_diff = diff >= self.pixel_diff_threshold
+            high_diff_ratio = float(np.mean(high_diff))
             changed = (
                 diff_score >= self.diff_threshold
                 or high_diff_ratio >= self.changed_pixel_ratio
+                or _has_local_change(high_diff)
             )
 
         # Keep latest gray frame; only commit to _last_ocr_gray when OCR actually runs

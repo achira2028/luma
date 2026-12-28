@@ -15,6 +15,7 @@ from typing import Deque, Dict, List, Optional, Tuple
 
 from dotenv import dotenv_values, load_dotenv, set_key
 from google import genai
+from google.genai import types
 
 
 def get_app_dir() -> Path:
@@ -395,7 +396,12 @@ class GeminiTranslator(_BaseSubtitleTranslator):
             or DEFAULT_MODEL
         )
         self.timeout_seconds = timeout_seconds
-        self._client = genai.Client(api_key=api_key)
+        # The SDK's own retries sleep inside the call (30s+ on a 429), freezing subtitles
+        # with no warning. Fail right away and let TranslationWorker back off instead.
+        self._client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1)),
+        )
 
     def _call_backend(self, prompt: str, system_instruction: str) -> str:
         try:
