@@ -185,6 +185,8 @@ class SubtitleOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self._text: str = ""
+        self._original_text: str = ""
+        self._bilingual_mode: bool = False
 
         # Typography & visual style properties
         self._font_family: str = "Tahoma"
@@ -340,19 +342,26 @@ class SubtitleOverlay(QWidget):
         self._cover_mode = bool(enabled)
         self._refresh_visual()
 
+    def set_bilingual_mode(self, enabled: bool) -> None:
+        """When enabled, render the original OCR subtitle above the Thai translation."""
+        self._bilingual_mode = bool(enabled)
+        self._refresh_visual()
+
     def set_vertical_offset(self, offset_px: int) -> None:
         self._vertical_offset = int(offset_px)
         self._refresh_visual()
 
-    def set_subtitle(self, text: str) -> None:
+    def set_subtitle(self, text: str, original_text: str = "") -> None:
         """Update displayed subtitle text; auto-hides when empty."""
         cleaned = (text or "").strip()
         if not cleaned:
             self._text = ""
+            self._original_text = ""
             self.hide()
             return
 
         self._text = cleaned
+        self._original_text = (original_text or "").strip()
         if self._move_mode:
             self._refresh_visual()
             return
@@ -364,12 +373,20 @@ class SubtitleOverlay(QWidget):
         self.update()
 
     def clear_subtitle(self) -> None:
-        self.set_subtitle("")
+        self.set_subtitle("", "")
 
     def _build_font(self) -> QFont:
         font = QFont(self._font_family, self._font_size)
         font.setFamilies([self._font_family, "Tahoma", "Leelawadee UI", "Segoe UI", "sans-serif"])
         font.setBold(self._font_bold)
+        font.setItalic(self._font_italic)
+        return font
+
+    def _build_original_font(self) -> QFont:
+        orig_size = max(11, int(round(self._font_size * 0.68)))
+        font = QFont(self._font_family, orig_size)
+        font.setFamilies([self._font_family, "Segoe UI", "Tahoma", "sans-serif"])
+        font.setBold(False)
         font.setItalic(self._font_italic)
         return font
 
@@ -380,11 +397,16 @@ class SubtitleOverlay(QWidget):
             return Qt.AlignmentFlag.AlignRight
         return Qt.AlignmentFlag.AlignHCenter
 
-    def _build_text_doc(self, text: str, max_text_width: float) -> QTextDocument:
+    def _build_text_doc(
+        self,
+        text: str,
+        max_text_width: float,
+        font: Optional[QFont] = None,
+    ) -> QTextDocument:
         """Build a QTextDocument with proper Thai word-boundary wrapping."""
         doc = QTextDocument()
         doc.setDocumentMargin(0)
-        doc.setDefaultFont(self._build_font())
+        doc.setDefaultFont(font if font is not None else self._build_font())
         opt = QTextOption()
         opt.setAlignment(self._h_align_flag())
         opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
@@ -422,6 +444,15 @@ class SubtitleOverlay(QWidget):
         doc = self._build_text_doc(text, float(max_text_width))
         measured_w = math.ceil(doc.idealWidth()) + 8  # room for bold/italic overhang
         measured_h = math.ceil(doc.size().height()) + 6
+
+        if self._bilingual_mode and self._original_text and extra_height == 0:
+            orig_doc = self._build_text_doc(
+                self._original_text,
+                float(max_text_width),
+                font=self._build_original_font(),
+            )
+            measured_w = max(measured_w, math.ceil(orig_doc.idealWidth()) + 8)
+            measured_h += math.ceil(orig_doc.size().height()) + 6
 
         text_box_w = min(max_text_width + pad_x * 2, measured_w + pad_x * 2)
         text_box_h = measured_h + pad_y * 2 + extra_height
@@ -494,10 +525,36 @@ class SubtitleOverlay(QWidget):
         doc = self._build_text_doc(self._text, avail_w)
         doc_h = doc.size().height()
         origin_x = float(pad_x)
-        origin_y = max(float(outline_pad + 2), (self.height() - doc_h) / 2.0)
+
+        show_orig = self._bilingual_mode and bool(self._original_text)
+        orig_doc: Optional[QTextDocument] = None
+        orig_h = 0.0
+        gap = 4.0 if show_orig else 0.0
+        if show_orig:
+            orig_doc = self._build_text_doc(
+                self._original_text,
+                avail_w,
+                font=self._build_original_font(),
+            )
+            orig_h = orig_doc.size().height()
+
+        total_h = orig_h + gap + doc_h
+        start_y = max(float(outline_pad + 2), (self.height() - total_h) / 2.0)
+
+        w = self._outline_width
+        if orig_doc is not None:
+            if w > 0:
+                ow = max(1, min(w, 2))
+                outline_orig = QColor(self._outline_color)
+                outline_orig.setAlpha(215)
+                for dx, dy in ((-ow, 0), (ow, 0), (0, -ow), (0, ow), (ow, ow)):
+                    self._draw_doc(painter, orig_doc, origin_x + dx, start_y + dy, outline_orig)
+            orig_color = QColor("#d4d4d8")
+            self._draw_doc(painter, orig_doc, origin_x, start_y, orig_color)
+
+        origin_y = start_y + orig_h + gap
 
         # Crisp outline + drop shadow around subtitle text
-        w = self._outline_width
         if w > 0:
             outline = QColor(self._outline_color)
             outline.setAlpha(235)

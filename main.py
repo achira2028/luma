@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import sys
 import threading
 import time
@@ -27,7 +28,7 @@ from PySide6.QtCore import (
     QThread,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -35,6 +36,7 @@ from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFontComboBox,
     QFrame,
     QHBoxLayout,
@@ -42,11 +44,14 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSlider,
     QStackedWidget,
+    QSystemTrayIcon,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -60,18 +65,24 @@ from capture_ocr import (
 from overlay import SubtitleOverlay
 from selector import RegionSelector
 from translator import (
+    DEFAULT_MODEL,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
+    GEMINI_MODEL_PRESETS,
+    OLLAMA_MODEL_PRESETS,
+    RETIRED_GEMINI_MODELS,
     TONE_PRESETS,
     TRANSLATION_MODES,
     GeminiTranslator,
     OllamaTranslator,
     SubtitleDebouncer,
     TranslatorAPIError,
+    TranslatorAuthError,
     TranslatorConfigError,
     _BaseSubtitleTranslator,
     get_app_dir,
-    is_similar_text,
+    is_same_text,
+    parse_glossary,
     save_api_key,
 )
 
@@ -260,15 +271,42 @@ def _make_vector_icon(kind: str, color: str = "#e5e5e5", size: int = 16) -> QIco
         p.drawEllipse(QPointF(5.5, 4.5), 1.6, 1.6)
         p.drawEllipse(QPointF(10.5, 8.0), 1.6, 1.6)
         p.drawEllipse(QPointF(6.8, 11.5), 1.6, 1.6)
+    elif kind == "book":
+        # Open book / glossary icon
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(2.4, 2.8, 5.6, 10.4), 1.2, 1.2)
+        p.drawRoundedRect(QRectF(8.0, 2.8, 5.6, 10.4), 1.2, 1.2)
+        p.drawLine(QPointF(4.2, 5.8), QPointF(6.2, 5.8))
+        p.drawLine(QPointF(9.8, 5.8), QPointF(11.8, 5.8))
+        p.drawLine(QPointF(9.8, 8.4), QPointF(11.8, 8.4))
+    elif kind == "save":
+        # Floppy / bookmark-save icon
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(2.5, 2.5, 11.0, 11.0), 1.5, 1.5)
+        p.drawRect(QRectF(5.0, 2.5, 6.0, 4.0))
+        p.drawRect(QRectF(4.8, 9.0, 6.4, 4.5))
+    elif kind == "trash":
+        # Minimal trash bin icon
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(QPointF(3.0, 4.5), QPointF(13.0, 4.5))
+        p.drawLine(QPointF(6.2, 2.8), QPointF(9.8, 2.8))
+        p.drawRoundedRect(QRectF(4.2, 4.5, 7.6, 8.8), 1.2, 1.2)
+        p.drawLine(QPointF(6.8, 6.8), QPointF(6.8, 11.0))
+        p.drawLine(QPointF(9.2, 6.8), QPointF(9.2, 11.0))
 
     p.end()
     return QIcon(px)
 
 
+# Wait after consecutive translation failures: 1.5s, 3s, 6s, ... up to the maximum
+RETRY_BASE_SEC = 1.5
+RETRY_MAX_SEC = 30.0
+
+
 class TranslationWorker(QThread):
     """Runs screen capture, OCR, debounce, and Gemini translation off the UI thread."""
 
-    subtitle_ready = Signal(str)
+    subtitle_ready = Signal(str, str)  # (translated_thai_text, original_ocr_text)
     preview_updated = Signal(str, str)  # (original_ocr_text, translated_thai_text)
     status_changed = Signal(str)  # "Ready", "Translating", "Idle", "Error"
     stats_updated = Signal(int, int)  # (api_calls, cache_hits)
@@ -329,6 +367,8 @@ class TranslationWorker(QThread):
         last_displayed_ocr = ""
         black_streak = 0
         drm_warned = False
+        failure_count = 0
+        retry_at = 0.0
 
         if not self._should_stop():
             self.status_changed.emit("Ready")
@@ -376,7 +416,9 @@ class TranslationWorker(QThread):
                     if self._should_stop():
                         break
 
-                    latest_ocr_text = ocr_text if is_valid_subtitle_text(ocr_text) else ""
+                    latest_ocr_text = (
+                        ocr_text if is_valid_subtitle_text(ocr_text, lang=self._source_lang) else ""
+                    )
 
                 # Apply mode-configured debounce + fuzzy matching before calling API
                 stable_text = self._debouncer.update(latest_ocr_text, now=now)
@@ -385,18 +427,23 @@ class TranslationWorker(QThread):
                     if not stable_text:
                         if last_displayed_ocr:
                             last_displayed_ocr = ""
-                            self.subtitle_ready.emit("")
+                            self.subtitle_ready.emit("", "")
                             self.status_changed.emit("Idle")
-                    elif not is_similar_text(stable_text, last_displayed_ocr, self._fuzzy_ratio):
+                    elif now < retry_at:
+                        # Backing off after an API error: keep this line pending, don't call yet
+                        self._debouncer.clear_last_emitted()
+                    elif not is_same_text(stable_text, last_displayed_ocr):
                         self.status_changed.emit("Translating")
+                        self.preview_updated.emit(stable_text, "กำลังแปล...")
                         try:
                             translated, _from_cache = self._translator.translate(
                                 stable_text, source_lang=self._source_lang
                             )
                             if self._should_stop():
                                 break
+                            failure_count = 0
                             last_displayed_ocr = stable_text
-                            self.subtitle_ready.emit(translated)
+                            self.subtitle_ready.emit(translated, stable_text)
                             self.preview_updated.emit(stable_text, translated)
                             self.stats_updated.emit(
                                 self._translator.api_call_count,
@@ -404,12 +451,24 @@ class TranslationWorker(QThread):
                             )
                             self.warning_emitted.emit("")
                             self.status_changed.emit("Ready")
+                        except TranslatorAuthError as exc:
+                            if not self._should_stop():
+                                self.status_changed.emit("Error")
+                                self.error_occurred.emit(str(exc))
+                            break
                         except TranslatorAPIError as exc:
                             if self._should_stop():
                                 break
+                            self._debouncer.clear_last_emitted()
                             self.warning_emitted.emit(str(exc))
                             self.status_changed.emit("Error")
-                            self._stop_event.wait(1.2)
+                            # Don't leave the previous line's translation up while waiting
+                            if last_displayed_ocr:
+                                last_displayed_ocr = ""
+                                self.subtitle_ready.emit("", "")
+                            delay = min(RETRY_BASE_SEC * 2 ** min(failure_count, 10), RETRY_MAX_SEC)
+                            failure_count += 1
+                            retry_at = time.monotonic() + delay
 
                 self._stop_event.wait(self._poll_interval_ms / 1000.0)
         finally:
@@ -812,6 +871,402 @@ class SubtitleStyleDialog(QDialog):
         self._emit_change()
 
 
+class GlossaryDialog(QDialog):
+    """Modal dialog for managing character names & custom terminology glossary."""
+
+    def __init__(self, current_text: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("พจนานุกรมชื่อตัวละคร / ศัพท์เฉพาะ")
+        self.setFixedWidth(440)
+        self._init_ui(current_text)
+        self._apply_styles()
+        self._update_count()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        _enable_windows_dark_titlebar(int(self.winId()))
+
+    def _init_ui(self, current_text: str) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        hint = QLabel(
+            "ใส่คำละ 1 บรรทัด รูปแบบ  คำต้นฉบับ = คำแปลไทย  (รองรับ = , -> , => , :)\n"
+            "AI จะยึดคำแปลเหล่านี้ให้ตรงกันตลอดเรื่อง (บรรทัดที่ขึ้นต้นด้วย # คือคอมเมนต์)"
+        )
+        hint.setObjectName("hintLbl")
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+
+        self._editor = QPlainTextEdit()
+        self._editor.setObjectName("glossaryEditor")
+        self._editor.setMinimumHeight(210)
+        self._editor.setPlaceholderText(
+            "# ตัวอย่าง:\n"
+            "Gojo Satoru = โกะโจ ซาโตรุ\n"
+            "Domain Expansion = กางอาณาเขต\n"
+            "Senpai = รุ่นพี่"
+        )
+        self._editor.setPlainText(current_text or "")
+        self._editor.textChanged.connect(self._update_count)
+        root.addWidget(self._editor)
+
+        meta_row = QHBoxLayout()
+        self._count_lbl = QLabel("พบ 0 คำที่ใช้งานได้")
+        self._count_lbl.setObjectName("countLbl")
+        meta_row.addWidget(self._count_lbl)
+        meta_row.addStretch()
+
+        clear_btn = QPushButton("ล้างทั้งหมด")
+        clear_btn.setObjectName("linkBtn")
+        clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_btn.clicked.connect(self._editor.clear)
+        meta_row.addWidget(clear_btn)
+        root.addLayout(meta_row)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addStretch()
+
+        cancel_btn = QPushButton("ยกเลิก")
+        cancel_btn.setObjectName("secondaryBtn")
+        cancel_btn.setFixedHeight(34)
+        cancel_btn.setMinimumWidth(84)
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        save_btn = QPushButton("บันทึก")
+        save_btn.setObjectName("primaryBtn")
+        save_btn.setFixedHeight(34)
+        save_btn.setMinimumWidth(96)
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.clicked.connect(self.accept)
+        btn_row.addWidget(save_btn)
+
+        root.addLayout(btn_row)
+
+    def _apply_styles(self) -> None:
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #1b1b1f;
+                color: #f3f3f3;
+                font-family: "Segoe UI", "Tahoma", sans-serif;
+            }
+            QLabel#hintLbl {
+                color: #a1a1aa;
+                font-size: 11.5px;
+            }
+            QLabel#countLbl {
+                color: #93c5fd;
+                font-size: 11.5px;
+            }
+            QPlainTextEdit#glossaryEditor {
+                background-color: #141418;
+                color: #f4f4f5;
+                border: 1px solid #30303a;
+                border-radius: 8px;
+                padding: 8px 10px;
+                font-family: "Consolas", "Tahoma", monospace;
+                font-size: 12.5px;
+                selection-background-color: #2563eb;
+            }
+            QPlainTextEdit#glossaryEditor:focus {
+                border-color: #3b82f6;
+            }
+            QPushButton#primaryBtn {
+                background-color: #2563eb;
+                color: #ffffff;
+                border: none;
+                border-radius: 7px;
+                font-size: 12.5px;
+                font-weight: 600;
+                padding: 0 14px;
+            }
+            QPushButton#primaryBtn:hover {
+                background-color: #3b82f6;
+            }
+            QPushButton#secondaryBtn {
+                background-color: #27272e;
+                color: #e4e4e7;
+                border: 1px solid #35353f;
+                border-radius: 7px;
+                font-size: 12.5px;
+                padding: 0 12px;
+            }
+            QPushButton#secondaryBtn:hover {
+                background-color: #303039;
+            }
+            QPushButton#linkBtn {
+                background: transparent;
+                border: none;
+                color: #a1a1aa;
+                font-size: 11.5px;
+            }
+            QPushButton#linkBtn:hover {
+                color: #f87171;
+            }
+            """
+        )
+
+    def _update_count(self) -> None:
+        count = len(parse_glossary(self._editor.toPlainText()))
+        self._count_lbl.setText(f"พบ {count} คำที่ใช้งานได้")
+
+    def glossary_text(self) -> str:
+        return self._editor.toPlainText().strip()
+
+
+def _format_srt_timestamp(seconds: float) -> str:
+    ms_total = max(0, int(round(seconds * 1000)))
+    hours, rem = divmod(ms_total, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def format_srt(entries: List[Dict[str, Any]], include_original: bool = False) -> str:
+    """Export subtitle history entries into standard SubRip (.srt) format."""
+    blocks: List[str] = []
+    for idx, item in enumerate(entries, start=1):
+        start = float(item.get("start_sec", 0.0))
+        end = item.get("end_sec")
+        if end is None or float(end) <= start + 0.25:
+            end_val = start + 3.0
+        else:
+            end_val = float(end)
+        th = str(item.get("translated", "")).strip()
+        orig = str(item.get("original", "")).strip()
+        if not th:
+            continue
+        body = f"{orig}\n{th}" if (include_original and orig) else th
+        blocks.append(
+            f"{idx}\n"
+            f"{_format_srt_timestamp(start)} --> {_format_srt_timestamp(end_val)}\n"
+            f"{body}"
+        )
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
+
+
+def format_txt(entries: List[Dict[str, Any]], include_original: bool = True) -> str:
+    """Export subtitle history entries into readable plain text."""
+    lines: List[str] = []
+    for item in entries:
+        wt = str(item.get("wall_time", "")).strip()
+        prefix = f"[{wt}] " if wt else ""
+        th = str(item.get("translated", "")).strip()
+        orig = str(item.get("original", "")).strip()
+        if not th:
+            continue
+        if include_original and orig:
+            lines.append(f"{prefix}{orig}\n    {th}")
+        else:
+            lines.append(f"{prefix}{th}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+class SubtitleHistoryDialog(QDialog):
+    """Session subtitle history viewer with .srt and .txt export."""
+
+    history_cleared = Signal()
+
+    def __init__(
+        self,
+        entries: List[Dict[str, Any]],
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("ประวัติซับไตเติล & Export")
+        self.resize(500, 440)
+        self._entries = entries
+        self._init_ui()
+        self._apply_styles()
+        self._refresh_view()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        _enable_windows_dark_titlebar(int(self.winId()))
+
+    def _init_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        top_row = QHBoxLayout()
+        self._count_lbl = QLabel("ทั้งหมด 0 บรรทัด")
+        self._count_lbl.setObjectName("countLbl")
+        top_row.addWidget(self._count_lbl)
+        top_row.addStretch()
+
+        self._include_orig_chk = QCheckBox("รวมซับต้นฉบับ")
+        self._include_orig_chk.setChecked(True)
+        self._include_orig_chk.toggled.connect(self._refresh_view)
+        top_row.addWidget(self._include_orig_chk)
+        root.addLayout(top_row)
+
+        self._viewer = QPlainTextEdit()
+        self._viewer.setObjectName("historyViewer")
+        self._viewer.setReadOnly(True)
+        self._viewer.setPlaceholderText("ยังไม่มีประวัติการแปลในเซสชันนี้")
+        root.addWidget(self._viewer, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+
+        clear_btn = QPushButton("ล้างประวัติ")
+        clear_btn.setObjectName("linkBtn")
+        clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_btn.clicked.connect(self._clear_history)
+        btn_row.addWidget(clear_btn)
+        btn_row.addStretch()
+
+        export_txt_btn = QPushButton("Export .txt")
+        export_txt_btn.setObjectName("secondaryBtn")
+        export_txt_btn.setFixedHeight(34)
+        export_txt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        export_txt_btn.clicked.connect(self._export_txt)
+        btn_row.addWidget(export_txt_btn)
+
+        export_srt_btn = QPushButton("Export .srt")
+        export_srt_btn.setObjectName("primaryBtn")
+        export_srt_btn.setFixedHeight(34)
+        export_srt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        export_srt_btn.clicked.connect(self._export_srt)
+        btn_row.addWidget(export_srt_btn)
+
+        close_btn = QPushButton("ปิด")
+        close_btn.setObjectName("secondaryBtn")
+        close_btn.setFixedHeight(34)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+
+        root.addLayout(btn_row)
+
+    def _apply_styles(self) -> None:
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #1b1b1f;
+                color: #f3f3f3;
+                font-family: "Segoe UI", "Tahoma", sans-serif;
+            }
+            QLabel#countLbl {
+                color: #93c5fd;
+                font-size: 12px;
+            }
+            QCheckBox {
+                color: #d4d4d8;
+                font-size: 12px;
+                spacing: 6px;
+            }
+            QPlainTextEdit#historyViewer {
+                background-color: #141418;
+                color: #f4f4f5;
+                border: 1px solid #30303a;
+                border-radius: 8px;
+                padding: 8px 10px;
+                font-family: "Tahoma", "Segoe UI", sans-serif;
+                font-size: 12.5px;
+                selection-background-color: #2563eb;
+            }
+            QPushButton#primaryBtn {
+                background-color: #2563eb;
+                color: #ffffff;
+                border: none;
+                border-radius: 7px;
+                font-size: 12.5px;
+                font-weight: 600;
+                padding: 0 14px;
+            }
+            QPushButton#primaryBtn:hover {
+                background-color: #3b82f6;
+            }
+            QPushButton#secondaryBtn {
+                background-color: #27272e;
+                color: #e4e4e7;
+                border: 1px solid #35353f;
+                border-radius: 7px;
+                font-size: 12.5px;
+                padding: 0 12px;
+            }
+            QPushButton#secondaryBtn:hover {
+                background-color: #303039;
+            }
+            QPushButton#linkBtn {
+                background: transparent;
+                border: none;
+                color: #a1a1aa;
+                font-size: 11.5px;
+            }
+            QPushButton#linkBtn:hover {
+                color: #f87171;
+            }
+            """
+        )
+
+    def _refresh_view(self) -> None:
+        self._count_lbl.setText(f"ทั้งหมด {len(self._entries)} บรรทัด")
+        self._viewer.setPlainText(
+            format_txt(self._entries, include_original=self._include_orig_chk.isChecked())
+        )
+        sb = self._viewer.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _clear_history(self) -> None:
+        if not self._entries:
+            return
+        self._entries.clear()
+        self.history_cleared.emit()
+        self._refresh_view()
+
+    def _export_srt(self) -> None:
+        if not self._entries:
+            QMessageBox.information(self, "ไม่มีข้อมูล", "ยังไม่มีประวัติซับสำหรับส่งออก")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "บันทึกไฟล์ซับไตเติล (.srt)",
+            "luma_subtitles.srt",
+            "SubRip Subtitle (*.srt)",
+        )
+        if not path:
+            return
+        try:
+            content = format_srt(
+                self._entries,
+                include_original=self._include_orig_chk.isChecked(),
+            )
+            Path(path).write_text(content, encoding="utf-8-sig")
+            QMessageBox.information(self, "ส่งออกสำเร็จ", f"บันทึกไฟล์แล้ว:\n{path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "ส่งออกไม่สำเร็จ", str(exc))
+
+    def _export_txt(self) -> None:
+        if not self._entries:
+            QMessageBox.information(self, "ไม่มีข้อมูล", "ยังไม่มีประวัติซับสำหรับส่งออก")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "บันทึกประวัติซับ (.txt)",
+            "luma_subtitles.txt",
+            "Text File (*.txt)",
+        )
+        if not path:
+            return
+        try:
+            content = format_txt(
+                self._entries,
+                include_original=self._include_orig_chk.isChecked(),
+            )
+            Path(path).write_text(content, encoding="utf-8-sig")
+            QMessageBox.information(self, "ส่งออกสำเร็จ", f"บันทึกไฟล์แล้ว:\n{path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "ส่งออกไม่สำเร็จ", str(exc))
+
+
 class ControlPanel(QMainWindow):
     """Clean, native Windows 11 dark utility UI for Luma."""
 
@@ -829,10 +1284,20 @@ class ControlPanel(QMainWindow):
         self._capture_region: Optional[Dict[str, int]] = None
         self._logical_rect: Optional[QRect] = None
         self._overlay_custom_center: Optional[Tuple[int, int]] = None
+        self._region_presets: Dict[str, Dict[str, Any]] = {}
+        self._bilingual_mode: bool = False
+        self._subtitle_history: List[Dict[str, Any]] = []
+        self._session_start_mono: Optional[float] = None
         self._subtitle_style: Dict[str, Any] = dict(DEFAULT_STYLE)
         self._provider: str = "gemini"  # "gemini" or "ollama"
+        self._gemini_model: str = DEFAULT_MODEL
         self._ollama_model: str = DEFAULT_OLLAMA_MODEL
         self._ollama_url: str = DEFAULT_OLLAMA_URL
+        self._glossary_text: str = ""
+        self._minimize_to_tray: bool = True
+        self._tray_notified: bool = False
+        self._force_quit: bool = False
+        self._tray_icon: Optional[QSystemTrayIcon] = None
         self._overlay_hidden_by_hotkey: bool = False
         self._hotkeys_registered: bool = False
         self._hotkey_filter: Optional[_GlobalHotkeyFilter] = None
@@ -855,12 +1320,18 @@ class ControlPanel(QMainWindow):
         self._init_ui()
         self._apply_styles()
         self._restore_saved_settings()
+        self._populate_model_combo()
+        self._refresh_preset_combo()
+        self._update_glossary_button()
+        self._update_history_button()
+        self._init_system_tray()
         self._try_init_translator(show_dialog=False)
         self.adjustSize()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         _enable_windows_dark_titlebar(int(self.winId()))
+        self._register_global_hotkeys()
 
     def _init_ui(self) -> None:
         central = QWidget()
@@ -980,6 +1451,37 @@ class ControlPanel(QMainWindow):
         self._region_label.setFixedHeight(18)
         root.addWidget(self._region_label)
 
+        # Region Presets Strip (save/switch capture regions per app/site)
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+
+        self._preset_combo = QComboBox()
+        self._preset_combo.setFixedHeight(28)
+        self._preset_combo.setToolTip("เลือกโปรไฟล์กรอบซับที่บันทึกไว้ (เช่น Netflix, YouTube, เกม)")
+        self._preset_combo.activated.connect(self._on_preset_selected)
+        preset_row.addWidget(self._preset_combo, 1)
+
+        self._save_preset_btn = QToolButton()
+        self._save_preset_btn.setObjectName("iconBtn")
+        self._save_preset_btn.setIcon(_make_vector_icon("save", "#b8b8b8", 14))
+        self._save_preset_btn.setIconSize(QSize(14, 14))
+        self._save_preset_btn.setFixedSize(28, 28)
+        self._save_preset_btn.setToolTip("บันทึกกรอบซับปัจจุบันเป็นโปรไฟล์ใหม่")
+        self._save_preset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._save_preset_btn.clicked.connect(self._save_region_preset)
+        preset_row.addWidget(self._save_preset_btn)
+
+        self._del_preset_btn = QToolButton()
+        self._del_preset_btn.setObjectName("iconBtn")
+        self._del_preset_btn.setIcon(_make_vector_icon("trash", "#9e9e9e", 14))
+        self._del_preset_btn.setIconSize(QSize(14, 14))
+        self._del_preset_btn.setFixedSize(28, 28)
+        self._del_preset_btn.setToolTip("ลบโปรไฟล์กรอบซับที่เลือกอยู่")
+        self._del_preset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._del_preset_btn.clicked.connect(self._delete_region_preset)
+        preset_row.addWidget(self._del_preset_btn)
+        root.addLayout(preset_row)
+
         # ── Single-Page Studio Settings Surface ──────────────────────────────
         settings_box = QFrame()
         settings_box.setObjectName("surface")
@@ -1006,6 +1508,31 @@ class ControlPanel(QMainWindow):
         self._tone_combo.currentIndexChanged.connect(self._on_tone_changed)
         quick_row.addWidget(self._tone_combo, 1)
         s_layout.addLayout(quick_row)
+
+        # Model Selector + Glossary Button Row
+        model_row = QHBoxLayout()
+        model_row.setSpacing(8)
+
+        self._model_combo = QComboBox()
+        self._model_combo.setFixedHeight(32)
+        self._model_combo.setEditable(True)
+        self._model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._model_combo.setToolTip("เลือกโมเดล AI หรือพิมพ์ชื่อโมเดลเองแล้วกด Enter")
+        self._model_combo.activated.connect(self._on_model_changed)
+        if self._model_combo.lineEdit() is not None:
+            self._model_combo.lineEdit().editingFinished.connect(self._on_model_changed)
+        model_row.addWidget(self._model_combo, 1)
+
+        self._glossary_btn = QPushButton(" พจนานุกรม")
+        self._glossary_btn.setObjectName("secondaryBtn")
+        self._glossary_btn.setIcon(_make_vector_icon("book", "#d4d4d8", 14))
+        self._glossary_btn.setIconSize(QSize(14, 14))
+        self._glossary_btn.setFixedHeight(32)
+        self._glossary_btn.setToolTip("ตั้งชื่อตัวละครและศัพท์เฉพาะเพื่อให้ AI แปลตรงกันตลอดเรื่อง")
+        self._glossary_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._glossary_btn.clicked.connect(self._open_glossary_dialog)
+        model_row.addWidget(self._glossary_btn)
+        s_layout.addLayout(model_row)
 
         # Full-Width Speed / Economy Segmented Bar
         mode_pill = QFrame()
@@ -1102,15 +1629,22 @@ class ControlPanel(QMainWindow):
 
         s_layout.addWidget(self._make_hairline())
 
-        # Quick Cover Mode toggle + Custom Style Dialog button
+        # Quick Cover Mode + Bilingual Mode toggles + Custom Style Dialog button
         style_row = QHBoxLayout()
         style_row.setSpacing(8)
 
-        self._cover_quick_chk = QCheckBox("ปิดทับซับเดิมเต็มกรอบ")
+        self._cover_quick_chk = QCheckBox("ปิดทับซับเดิม")
         self._cover_quick_chk.setObjectName("quickChk")
         self._cover_quick_chk.setToolTip("ขยายพื้นหลังซับให้เต็มกรอบที่เลือก เพื่อปิดซับภาษาเดิมมิด 100%")
         self._cover_quick_chk.toggled.connect(self._on_quick_cover_toggled)
-        style_row.addWidget(self._cover_quick_chk, 1)
+        style_row.addWidget(self._cover_quick_chk)
+
+        self._bilingual_chk = QCheckBox("2 ภาษา")
+        self._bilingual_chk.setObjectName("quickChk")
+        self._bilingual_chk.setToolTip("แสดงซับต้นฉบับไว้ด้านบนคู่กับคำแปลภาษาไทย")
+        self._bilingual_chk.toggled.connect(self._on_bilingual_toggled)
+        style_row.addWidget(self._bilingual_chk)
+        style_row.addStretch()
 
         self._style_btn = QPushButton("ปรับแต่งข้อความ...")
         self._style_btn.setObjectName("secondaryBtn")
@@ -1181,6 +1715,13 @@ class ControlPanel(QMainWindow):
         credit_lbl.setToolTip("คีย์ลัด: Ctrl+Alt+S เริ่ม/หยุดแปล | Ctrl+Alt+H ซ่อน/แสดงซับ")
         footer.addWidget(credit_lbl)
         footer.addStretch()
+
+        self._history_btn = QPushButton("ประวัติ")
+        self._history_btn.setObjectName("linkBtn")
+        self._history_btn.setToolTip("ดูประวัติซับที่แปลแล้วและส่งออกเป็น .srt / .txt")
+        self._history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._history_btn.clicked.connect(self._open_history_dialog)
+        footer.addWidget(self._history_btn)
 
         clear_btn = QPushButton("ล้างแคช")
         clear_btn.setObjectName("linkBtn")
@@ -1390,12 +1931,38 @@ class ControlPanel(QMainWindow):
             QComboBox:hover {
                 border-color: #4f4f5a;
             }
+            QComboBox QLineEdit {
+                background-color: transparent;
+                color: #f0f0f0;
+                border: none;
+                selection-background-color: #2563eb;
+            }
             QComboBox QAbstractItemView {
                 background-color: #222226;
                 color: #f0f0f0;
                 border: 1px solid #383842;
                 selection-background-color: #2563eb;
                 outline: none;
+            }
+            QMenu {
+                background-color: #222226;
+                color: #f0f0f0;
+                border: 1px solid #383842;
+                border-radius: 6px;
+                padding: 4px;
+            }
+            QMenu::item {
+                padding: 6px 18px 6px 12px;
+                border-radius: 4px;
+            }
+            QMenu::item:selected {
+                background-color: #2563eb;
+                color: #ffffff;
+            }
+            QMenu::separator {
+                height: 1px;
+                background: #34343c;
+                margin: 4px 6px;
             }
             QSlider::groove:horizontal {
                 height: 4px;
@@ -1512,11 +2079,131 @@ class ControlPanel(QMainWindow):
     def _on_quick_cover_toggled(self, checked: bool) -> None:
         self._apply_subtitle_style({"cover_mode": checked}, auto_bump_opacity=True)
 
+    def _on_bilingual_toggled(self, checked: bool) -> None:
+        self._bilingual_mode = bool(checked)
+        self._overlay.set_bilingual_mode(self._bilingual_mode)
+        self._persist_settings()
+
+    def _refresh_preset_combo(self, select_name: Optional[str] = None) -> None:
+        self._preset_combo.blockSignals(True)
+        self._preset_combo.clear()
+        self._preset_combo.addItem("โปรไฟล์กรอบซับ...", "")
+        for name in sorted(self._region_presets.keys()):
+            self._preset_combo.addItem(name, name)
+        if select_name:
+            idx = self._preset_combo.findData(select_name)
+            if idx >= 0:
+                self._preset_combo.setCurrentIndex(idx)
+        self._del_preset_btn.setEnabled(bool(self._preset_combo.currentData()))
+        self._preset_combo.blockSignals(False)
+
+    def _on_preset_selected(self, idx: int) -> None:
+        name = str(self._preset_combo.itemData(idx) or "")
+        self._del_preset_btn.setEnabled(bool(name))
+        if not name or name not in self._region_presets:
+            return
+        preset = self._region_presets[name]
+        region = preset.get("capture_region")
+        lrect = preset.get("logical_rect")
+        if (
+            not isinstance(region, dict)
+            or not all(k in region for k in ("left", "top", "width", "height"))
+            or not isinstance(lrect, list)
+            or len(lrect) != 4
+        ):
+            return
+
+        was_running = self._is_running()
+        if was_running:
+            self._stop_translation()
+
+        self._capture_region = {k: int(region[k]) for k in ("left", "top", "width", "height")}
+        self._logical_rect = QRect(int(lrect[0]), int(lrect[1]), int(lrect[2]), int(lrect[3]))
+        custom = preset.get("overlay_custom_center")
+        if isinstance(custom, list) and len(custom) == 2:
+            self._overlay_custom_center = (int(custom[0]), int(custom[1]))
+            self._overlay.set_region(self._logical_rect, reset_custom_pos=False)
+            self._overlay.set_custom_center(int(custom[0]), int(custom[1]))
+            self._reset_offset_btn.setVisible(True)
+        else:
+            self._overlay_custom_center = None
+            self._overlay.set_region(self._logical_rect, reset_custom_pos=True)
+            self._reset_offset_btn.setVisible(self._offset_slider.value() != 0)
+
+        self._region_label.setText(
+            f"กรอบซับ [{name}]: {self._capture_region['width']} × {self._capture_region['height']} px "
+            f"ที่ ({self._capture_region['left']}, {self._capture_region['top']})"
+        )
+        self._region_label.setStyleSheet("color: #a3a3a3; font-size: 11.5px; padding-left: 2px;")
+        self._persist_settings()
+        if was_running:
+            self._start_translation()
+
+    def _save_region_preset(self) -> None:
+        if self._capture_region is None or self._logical_rect is None:
+            QMessageBox.information(
+                self,
+                "ยังไม่ได้เลือกกรอบซับ",
+                "กรุณากดปุ่ม 'กรอบซับ' เพื่อลากเลือกตำแหน่งก่อนบันทึกโปรไฟล์",
+            )
+            return
+        current_name = str(self._preset_combo.currentData() or "")
+        name, ok = QInputDialog.getText(
+            self,
+            "บันทึกโปรไฟล์กรอบซับ",
+            "ตั้งชื่อโปรไฟล์ (เช่น Netflix เต็มจอ, YouTube, เกม):",
+            QLineEdit.EchoMode.Normal,
+            current_name,
+        )
+        if not ok or not name.strip():
+            return
+        cleaned = name.strip()
+        self._region_presets[cleaned] = {
+            "capture_region": dict(self._capture_region),
+            "logical_rect": [
+                self._logical_rect.x(),
+                self._logical_rect.y(),
+                self._logical_rect.width(),
+                self._logical_rect.height(),
+            ],
+            "overlay_custom_center": (
+                list(self._overlay_custom_center)
+                if self._overlay_custom_center is not None
+                else None
+            ),
+        }
+        self._refresh_preset_combo(select_name=cleaned)
+        self._persist_settings()
+
+    def _delete_region_preset(self) -> None:
+        name = str(self._preset_combo.currentData() or "")
+        if not name or name not in self._region_presets:
+            return
+        del self._region_presets[name]
+        self._refresh_preset_combo()
+        self._persist_settings()
+
+    def _update_history_button(self) -> None:
+        count = len(self._subtitle_history)
+        self._history_btn.setText(f"ประวัติ ({count})" if count > 0 else "ประวัติ")
+
+    def _open_history_dialog(self) -> None:
+        dlg = SubtitleHistoryDialog(self._subtitle_history, parent=self)
+        dlg.history_cleared.connect(self._on_history_cleared)
+        dlg.exec()
+
+    def _on_history_cleared(self) -> None:
+        self._session_start_mono = None
+        self._update_history_button()
+
     def _open_style_dialog(self) -> None:
         # Show preview temporarily if nothing is currently displayed so user sees changes live
         auto_preview = not self._is_running() and not self._preview_active and not self._move_mode
         if auto_preview:
-            self._overlay.set_subtitle("ตัวอย่างซับไตเติล Luma — ปรับฟอนต์ สี และขอบได้ทันที")
+            self._overlay.set_subtitle(
+                "ตัวอย่างซับไตเติล Luma — ปรับฟอนต์ สี และขอบได้ทันที",
+                "Luma subtitle preview — customize font, color & outline",
+            )
 
         dlg = SubtitleStyleDialog(self._subtitle_style, parent=self)
         dlg.style_changed.connect(
@@ -1547,8 +2234,63 @@ class ControlPanel(QMainWindow):
             self._stop_translation()
         self._provider = new_provider
         self._translator = None
+        self._populate_model_combo()
         self._try_init_translator(show_dialog=False)
         self._persist_settings()
+
+    def _populate_model_combo(self) -> None:
+        self._model_combo.blockSignals(True)
+        self._model_combo.clear()
+        if self._provider == "ollama":
+            for model_id in OLLAMA_MODEL_PRESETS:
+                self._model_combo.addItem(model_id, model_id)
+            if self._ollama_model and self._model_combo.findText(self._ollama_model) < 0:
+                self._model_combo.insertItem(0, self._ollama_model, self._ollama_model)
+            self._model_combo.setCurrentText(self._ollama_model)
+            self._model_combo.setToolTip("เลือกโมเดล Local Ollama หรือพิมพ์ชื่อโมเดลแล้วกด Enter")
+        else:
+            for model_id, desc in GEMINI_MODEL_PRESETS:
+                self._model_combo.addItem(model_id, model_id)
+                idx = self._model_combo.count() - 1
+                self._model_combo.setItemData(idx, desc, Qt.ItemDataRole.ToolTipRole)
+            if self._gemini_model and self._model_combo.findText(self._gemini_model) < 0:
+                self._model_combo.insertItem(0, self._gemini_model, self._gemini_model)
+            self._model_combo.setCurrentText(self._gemini_model)
+            self._model_combo.setToolTip("เลือกโมเดล Gemini หรือพิมพ์ชื่อโมเดลเองแล้วกด Enter")
+        self._model_combo.blockSignals(False)
+
+    def _on_model_changed(self) -> None:
+        chosen = self._model_combo.currentText().strip()
+        if not chosen:
+            self._populate_model_combo()
+            return
+        if self._provider == "ollama":
+            if chosen == self._ollama_model:
+                return
+            self._ollama_model = chosen
+        else:
+            if chosen == self._gemini_model:
+                return
+            self._gemini_model = chosen
+
+        if self._is_running():
+            self._stop_translation()
+        self._translator = None
+        self._try_init_translator(show_dialog=False)
+        self._persist_settings()
+
+    def _update_glossary_button(self) -> None:
+        count = len(parse_glossary(self._glossary_text))
+        self._glossary_btn.setText(f" พจนานุกรม ({count})" if count > 0 else " พจนานุกรม")
+
+    def _open_glossary_dialog(self) -> None:
+        dlg = GlossaryDialog(self._glossary_text, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._glossary_text = dlg.glossary_text()
+            self._update_glossary_button()
+            if self._translator is not None:
+                self._translator.set_glossary(self._glossary_text)
+            self._persist_settings()
 
     def _persist_settings(self) -> None:
         if self._loading_settings:
@@ -1558,8 +2300,13 @@ class ControlPanel(QMainWindow):
             "mode": self._current_mode,
             "tone": str(self._tone_combo.currentData()),
             "provider": self._provider,
+            "gemini_model": self._gemini_model,
             "ollama_model": self._ollama_model,
             "ollama_url": self._ollama_url,
+            "glossary": self._glossary_text,
+            "bilingual_mode": bool(self._bilingual_mode),
+            "region_presets": self._region_presets,
+            "minimize_to_tray": bool(self._minimize_to_tray),
             "font_size": int(self._font_slider.value()),
             "bg_opacity": int(self._opacity_slider.value()),
             "vertical_offset": int(self._offset_slider.value()),
@@ -1616,10 +2363,27 @@ class ControlPanel(QMainWindow):
                 else:
                     self._prov_gemini_btn.setChecked(True)
 
+            if isinstance(saved.get("gemini_model"), str) and saved["gemini_model"].strip():
+                model = saved["gemini_model"].strip()
+                self._gemini_model = RETIRED_GEMINI_MODELS.get(model, model)
             if isinstance(saved.get("ollama_model"), str) and saved["ollama_model"].strip():
                 self._ollama_model = saved["ollama_model"].strip()
             if isinstance(saved.get("ollama_url"), str) and saved["ollama_url"].strip():
                 self._ollama_url = saved["ollama_url"].strip()
+            if isinstance(saved.get("glossary"), str):
+                self._glossary_text = saved["glossary"]
+            if isinstance(saved.get("bilingual_mode"), bool):
+                self._bilingual_mode = saved["bilingual_mode"]
+                self._bilingual_chk.setChecked(self._bilingual_mode)
+                self._overlay.set_bilingual_mode(self._bilingual_mode)
+            if isinstance(saved.get("region_presets"), dict):
+                self._region_presets = {
+                    str(k): v
+                    for k, v in saved["region_presets"].items()
+                    if isinstance(k, str) and isinstance(v, dict)
+                }
+            if isinstance(saved.get("minimize_to_tray"), bool):
+                self._minimize_to_tray = saved["minimize_to_tray"]
 
             if isinstance(saved.get("font_size"), int):
                 self._font_slider.setValue(saved["font_size"])
@@ -1670,7 +2434,10 @@ class ControlPanel(QMainWindow):
         if checked:
             if self._is_running():
                 self._stop_translation()
-            self._overlay.set_subtitle("ตัวอย่างซับไตเติล Luma — ปรับขนาดฟอนต์และตำแหน่งได้เลย")
+            self._overlay.set_subtitle(
+                "ตัวอย่างซับไตเติล Luma — ปรับขนาดฟอนต์และตำแหน่งได้เลย",
+                "Luma subtitle preview — adjust font & position",
+            )
         else:
             self._overlay.clear_subtitle()
 
@@ -1703,13 +2470,18 @@ class ControlPanel(QMainWindow):
                 model_name=self._ollama_model,
                 base_url=self._ollama_url,
                 tone=tone,
+                glossary=self._glossary_text,
             )
             self._update_api_key_state(True)
             self._show_warning("")
             return True
 
         try:
-            self._translator = GeminiTranslator(tone=tone)
+            self._translator = GeminiTranslator(
+                model_name=self._gemini_model,
+                tone=tone,
+                glossary=self._glossary_text,
+            )
             self._update_api_key_state(True)
             self._show_warning("")
             return True
@@ -1845,6 +2617,9 @@ class ControlPanel(QMainWindow):
         self._reset_toggle_button()
         self._set_status_badge("Idle")
 
+    def has_running_workers(self) -> bool:
+        return self._is_running() or any(w.isRunning() for w in self._stopping_workers)
+
     def _cleanup_stopping_worker(self, worker: TranslationWorker) -> None:
         if worker in self._stopping_workers:
             self._stopping_workers.remove(worker)
@@ -1866,12 +2641,44 @@ class ControlPanel(QMainWindow):
         self._overlay.clear_subtitle()
         QMessageBox.warning(self, "เกิดข้อผิดพลาดระหว่างทำงาน", message)
 
-    def _on_subtitle_ready(self, text: str) -> None:
+    def _on_subtitle_ready(self, text: str, original_text: str = "") -> None:
+        cleaned = (text or "").strip()
+        orig_cleaned = (original_text or "").strip()
+        now_mono = time.monotonic()
+
+        if cleaned:
+            if self._session_start_mono is None:
+                self._session_start_mono = now_mono
+            rel_sec = max(0.0, now_mono - self._session_start_mono)
+            if self._subtitle_history and self._subtitle_history[-1].get("end_sec") is None:
+                prev_start = float(self._subtitle_history[-1]["start_sec"])
+                self._subtitle_history[-1]["end_sec"] = max(prev_start + 0.5, rel_sec)
+            self._subtitle_history.append(
+                {
+                    "start_sec": rel_sec,
+                    "end_sec": None,
+                    "original": orig_cleaned,
+                    "translated": cleaned,
+                    "wall_time": time.strftime("%H:%M:%S"),
+                }
+            )
+            self._update_history_button()
+        else:
+            if (
+                self._session_start_mono is not None
+                and self._subtitle_history
+                and self._subtitle_history[-1].get("end_sec") is None
+            ):
+                rel_sec = max(0.0, now_mono - self._session_start_mono)
+                prev_start = float(self._subtitle_history[-1]["start_sec"])
+                self._subtitle_history[-1]["end_sec"] = max(prev_start + 0.5, rel_sec)
+
         if self._overlay_hidden_by_hotkey:
-            self._overlay._text = (text or "").strip()
+            self._overlay._text = cleaned
+            self._overlay._original_text = orig_cleaned
             self._overlay.hide()
             return
-        self._overlay.set_subtitle(text)
+        self._overlay.set_subtitle(cleaned, orig_cleaned)
 
     def _on_preview_updated(self, original: str, translated: str) -> None:
         orig_short = original if len(original) <= 64 else original[:61] + "..."
@@ -1934,6 +2741,7 @@ class ControlPanel(QMainWindow):
             if not ok or not model.strip():
                 return
             self._ollama_model = model.strip()
+            self._populate_model_combo()
             if self._is_running():
                 self._stop_translation()
             self._try_init_translator(show_dialog=True)
@@ -1959,7 +2767,13 @@ class ControlPanel(QMainWindow):
             return
         try:
             save_api_key(cleaned)
+            # The running worker holds the old key's client, so restart it with the new one
+            was_running = self._is_running()
+            if was_running:
+                self._stop_translation()
             if self._try_init_translator(show_dialog=True):
+                if was_running:
+                    self._start_translation()
                 QMessageBox.information(
                     self,
                     "บันทึกสำเร็จ",
@@ -1968,7 +2782,186 @@ class ControlPanel(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "บันทึกไม่สำเร็จ", f"ไม่สามารถบันทึก .env ได้: {exc}")
 
+    # ── Global Hotkeys & System Tray ─────────────────────────────────────────
+    def _register_global_hotkeys(self) -> None:
+        if self._hotkeys_registered or sys.platform != "win32":
+            return
+        app = QApplication.instance()
+        if app is None:
+            return
+        try:
+            user32 = ctypes.windll.user32
+            mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
+            user32.RegisterHotKey(None, HOTKEY_TOGGLE_TRANSLATE, mods, VK_S)
+            user32.RegisterHotKey(None, HOTKEY_TOGGLE_HIDE, mods, VK_H)
+            self._hotkey_filter = _GlobalHotkeyFilter(
+                on_toggle_translate=self._toggle_translation,
+                on_toggle_hide=self._toggle_overlay_visibility,
+            )
+            app.installNativeEventFilter(self._hotkey_filter)
+            self._hotkeys_registered = True
+        except Exception:
+            self._hotkeys_registered = False
+
+    def _unregister_global_hotkeys(self) -> None:
+        if not self._hotkeys_registered or sys.platform != "win32":
+            return
+        try:
+            user32 = ctypes.windll.user32
+            user32.UnregisterHotKey(None, HOTKEY_TOGGLE_TRANSLATE)
+            user32.UnregisterHotKey(None, HOTKEY_TOGGLE_HIDE)
+        except Exception:
+            pass
+        app = QApplication.instance()
+        if app is not None and self._hotkey_filter is not None:
+            try:
+                app.removeNativeEventFilter(self._hotkey_filter)
+            except Exception:
+                pass
+        self._hotkey_filter = None
+        self._hotkeys_registered = False
+
+    def _toggle_overlay_visibility(self) -> None:
+        self._overlay_hidden_by_hotkey = not self._overlay_hidden_by_hotkey
+        if self._overlay_hidden_by_hotkey:
+            self._overlay.hide()
+        else:
+            if getattr(self._overlay, "_text", ""):
+                self._overlay.set_subtitle(
+                    self._overlay._text,
+                    getattr(self._overlay, "_original_text", ""),
+                )
+        self._sync_tray_menu()
+
+    def _init_system_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+
+        icon = self.windowIcon()
+        if icon.isNull():
+            icon = _make_vector_icon("play", "#3b82f6", 32)
+
+        self._tray_icon = QSystemTrayIcon(icon, self)
+        self._tray_icon.setToolTip("Luma — แปลซับไตเติลเรียลไทม์")
+
+        menu = QMenu(self)
+        menu.aboutToShow.connect(self._sync_tray_menu)
+
+        self._tray_show_action = QAction("ซ่อนหน้าต่าง Luma", self)
+        self._tray_show_action.triggered.connect(self._toggle_window_visibility)
+        menu.addAction(self._tray_show_action)
+
+        menu.addSeparator()
+
+        self._tray_toggle_action = QAction("เริ่มแปลซับ (Ctrl+Alt+S)", self)
+        self._tray_toggle_action.triggered.connect(self._toggle_translation)
+        menu.addAction(self._tray_toggle_action)
+
+        self._tray_hide_sub_action = QAction("ซ่อนซับชั่วคราว (Ctrl+Alt+H)", self)
+        self._tray_hide_sub_action.setCheckable(True)
+        self._tray_hide_sub_action.triggered.connect(self._toggle_overlay_visibility)
+        menu.addAction(self._tray_hide_sub_action)
+
+        glossary_action = QAction("พจนานุกรมศัพท์เฉพาะ...", self)
+        glossary_action.triggered.connect(self._open_glossary_from_tray)
+        menu.addAction(glossary_action)
+
+        history_action = QAction("ประวัติซับ / Export .srt...", self)
+        history_action.triggered.connect(self._open_history_from_tray)
+        menu.addAction(history_action)
+
+        menu.addSeparator()
+
+        self._tray_min_close_action = QAction("ย่อลงถาดเมื่อปิดหน้าต่าง", self)
+        self._tray_min_close_action.setCheckable(True)
+        self._tray_min_close_action.setChecked(self._minimize_to_tray)
+        self._tray_min_close_action.toggled.connect(self._on_minimize_to_tray_toggled)
+        menu.addAction(self._tray_min_close_action)
+
+        quit_action = QAction("ออกจากโปรแกรม", self)
+        quit_action.triggered.connect(self._quit_application)
+        menu.addAction(quit_action)
+
+        self._tray_icon.setContextMenu(menu)
+        self._tray_icon.activated.connect(self._on_tray_activated)
+        self._tray_icon.show()
+
+    def _sync_tray_menu(self) -> None:
+        if self._tray_icon is None:
+            return
+        self._tray_show_action.setText(
+            "ซ่อนหน้าต่าง Luma" if self.isVisible() else "แสดงหน้าต่าง Luma"
+        )
+        self._tray_toggle_action.setText(
+            "หยุดแปล (Ctrl+Alt+S)" if self._is_running() else "เริ่มแปลซับ (Ctrl+Alt+S)"
+        )
+        self._tray_hide_sub_action.blockSignals(True)
+        self._tray_hide_sub_action.setChecked(self._overlay_hidden_by_hotkey)
+        self._tray_hide_sub_action.blockSignals(False)
+        self._tray_min_close_action.blockSignals(True)
+        self._tray_min_close_action.setChecked(self._minimize_to_tray)
+        self._tray_min_close_action.blockSignals(False)
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._toggle_window_visibility()
+
+    def _toggle_window_visibility(self) -> None:
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+        self._sync_tray_menu()
+
+    def _open_glossary_from_tray(self) -> None:
+        if not self.isVisible():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self._open_glossary_dialog()
+
+    def _open_history_from_tray(self) -> None:
+        if not self.isVisible():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self._open_history_dialog()
+
+    def _on_minimize_to_tray_toggled(self, checked: bool) -> None:
+        self._minimize_to_tray = checked
+        self._persist_settings()
+
+    def _quit_application(self) -> None:
+        self._force_quit = True
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
     def closeEvent(self, event) -> None:  # noqa: N802
+        if (
+            not self._force_quit
+            and self._minimize_to_tray
+            and self._tray_icon is not None
+            and self._tray_icon.isVisible()
+        ):
+            event.ignore()
+            self.hide()
+            if not self._tray_notified:
+                self._tray_notified = True
+                self._tray_icon.showMessage(
+                    "Luma ย่อลงถาดระบบแล้ว",
+                    "โปรแกรมยังทำงานอยู่เบื้องหลัง คลิกไอคอนเพื่อเปิด หรือคลิกขวาเพื่อออก",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    3000,
+                )
+            return
+
         self._unregister_global_hotkeys()
         self._stop_translation()
         for worker in list(self._stopping_workers):
@@ -1976,7 +2969,12 @@ class ControlPanel(QMainWindow):
             worker.wait(1000)
         self._overlay.close()
         self._selector.close()
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
         super().closeEvent(event)
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
 
 def _load_app_icon() -> QIcon:
@@ -2009,13 +3007,19 @@ def main() -> int:
     )
     app = QApplication(sys.argv)
     app.setApplicationName("Luma")
+    app.setQuitOnLastWindowClosed(False)
     icon = _load_app_icon()
     if not icon.isNull():
         app.setWindowIcon(icon)
 
     window = ControlPanel()
     window.show()
-    return app.exec()
+    exit_code = app.exec()
+    if window.has_running_workers():
+        # A network call is still blocking a worker; destroying its QThread now would crash.
+        # Settings are already on disk, so end the process without the Qt teardown.
+        os._exit(exit_code)
+    return exit_code
 
 
 if __name__ == "__main__":

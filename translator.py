@@ -11,7 +11,7 @@ import urllib.request
 from collections import OrderedDict, deque
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Deque, Dict, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv, set_key
 from google import genai
@@ -76,8 +76,55 @@ TONE_PRESETS: Dict[str, Dict[str, str]] = {
 
 # Fastest, lowest-cost current model for high-frequency real-time subtitle translation
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MODEL_PRESETS: List[Tuple[str, str]] = [
+    ("gemini-3.5-flash-lite", "gemini-3.5-flash-lite (เร็ว/ประหยัด)"),
+    ("gemini-3.5-flash", "gemini-3.5-flash (สมดุล/แม่นยำ)"),
+]
+# Models Google shut down on 2026-12-01 -> replacement for previously saved settings
+RETIRED_GEMINI_MODELS: Dict[str, str] = {
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.5-pro": "gemini-3.5-flash",
+}
+# Models that accept thinking_level "minimal"; every other text model accepts "low"
+_MINIMAL_THINKING_PREFIXES = (
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash",
+)
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
+OLLAMA_MODEL_PRESETS: List[str] = [
+    "qwen2.5:7b",
+    "qwen2.5:14b",
+    "llama3.1:8b",
+    "gemma3:12b",
+]
+
+
+def parse_glossary(glossary_text: str) -> List[Tuple[str, str]]:
+    """Parse user glossary text (one 'source = target' entry per line) into clean pairs."""
+    entries: List[Tuple[str, str]] = []
+    if not glossary_text:
+        return entries
+
+    for raw_line in glossary_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        sep = None
+        for candidate in ("=>", "->", "=", ":"):
+            if candidate in line:
+                sep = candidate
+                break
+        if sep is None:
+            continue
+        src, dst = line.split(sep, 1)
+        src = src.strip()
+        dst = dst.strip()
+        if src and dst:
+            entries.append((src, dst))
+    return entries
 
 LANGUAGE_NAMES = {
     "en": "English",
@@ -91,23 +138,23 @@ LANGUAGE_NAMES = {
 TRANSLATION_MODES: Dict[str, Dict[str, object]] = {
     "fast": {
         "label": "ไว (Fast)",
-        "debounce_sec": 0.15,
-        "ocr_interval_sec": 0.15,
-        "poll_ms": 80,
+        "debounce_sec": 0.14,
+        "ocr_interval_sec": 0.14,
+        "poll_ms": 70,
         "fuzzy_ratio": 0.92,
     },
     "balanced": {
         "label": "สมดุล (Balanced)",
-        "debounce_sec": 0.25,
-        "ocr_interval_sec": 0.22,
-        "poll_ms": 100,
+        "debounce_sec": 0.20,
+        "ocr_interval_sec": 0.18,
+        "poll_ms": 90,
         "fuzzy_ratio": 0.88,
     },
     "economy": {
         "label": "ประหยัด (Economy)",
-        "debounce_sec": 0.40,
-        "ocr_interval_sec": 0.35,
-        "poll_ms": 140,
+        "debounce_sec": 0.35,
+        "ocr_interval_sec": 0.30,
+        "poll_ms": 130,
         "fuzzy_ratio": 0.82,
     },
 }
@@ -124,12 +171,31 @@ def is_similar_text(a: str, b: str, threshold: float = 0.88) -> bool:
     return SequenceMatcher(None, a.lower(), b.lower()).ratio() >= threshold
 
 
+def _fold_ocr_text(text: str) -> str:
+    """Drop case, spacing, punctuation and look-alike glyphs that OCR commonly confuses."""
+    folded = text.lower().replace("|", "l")
+    folded = "".join(ch for ch in folded if ch.isalnum())
+    return folded.replace("i", "l").replace("1", "l").replace("0", "o")
+
+
+def is_same_text(a: str, b: str) -> bool:
+    """Return True if two OCR strings are the same line apart from trivial OCR noise."""
+    if a == b:
+        return True
+    folded = _fold_ocr_text(a)
+    return bool(folded) and folded == _fold_ocr_text(b)
+
+
 class TranslatorConfigError(RuntimeError):
     """Raised when translator configuration (e.g. API key) is missing or invalid."""
 
 
 class TranslatorAPIError(RuntimeError):
     """Raised when the translation backend call fails."""
+
+
+class TranslatorAuthError(TranslatorAPIError):
+    """Raised when the API key is rejected; retrying cannot succeed."""
 
 
 class SubtitleDebouncer:
@@ -151,22 +217,42 @@ class SubtitleDebouncer:
         self._pending_since = 0.0
         self._last_emitted = None
 
+    def clear_last_emitted(self) -> None:
+        """Allow the current pending subtitle to be emitted again (e.g. after a transient API error)."""
+        self._last_emitted = None
+
     def update(self, text: str, now: Optional[float] = None) -> Optional[str]:
         current_time = time.monotonic() if now is None else now
 
-        if self._pending_text is None or not is_similar_text(
-            text, self._pending_text, self.fuzzy_threshold
+        # What is already on screen: drop any half-stabilized misread of it
+        if self._last_emitted is not None and is_same_text(text, self._last_emitted):
+            self._pending_text = text
+            self._pending_since = current_time
+            return None
+
+        # Close to the emitted line but not the same: either OCR jitter or a real change
+        # ("can" -> "can't"). Require this exact reading to hold longer before emitting it.
+        is_revision = self._last_emitted is not None and is_similar_text(
+            text, self._last_emitted, self.fuzzy_threshold
+        )
+
+        if self._pending_text is None or not (
+            is_same_text(text, self._pending_text)
+            or (
+                not is_revision
+                and is_similar_text(text, self._pending_text, self.fuzzy_threshold)
+            )
         ):
             self._pending_text = text
             self._pending_since = current_time
             return None
 
-        if self._last_emitted is not None and is_similar_text(
-            self._pending_text, self._last_emitted, self.fuzzy_threshold
-        ):
-            return None
+        # Prefer the longer/more complete OCR read if it grew while stabilizing
+        if len(text) >= len(self._pending_text):
+            self._pending_text = text
 
-        if (current_time - self._pending_since) >= self.delay_seconds:
+        delay = max(self.delay_seconds * 2, 0.4) if is_revision else self.delay_seconds
+        if (current_time - self._pending_since) >= delay:
             self._last_emitted = self._pending_text
             return self._last_emitted
 
@@ -181,9 +267,12 @@ class _BaseSubtitleTranslator:
         max_cache_size: int = 2000,
         context_window: int = 3,
         tone: str = "general",
+        glossary: str = "",
     ) -> None:
         self.max_cache_size = max_cache_size
         self.tone = tone if tone in TONE_PRESETS else "general"
+        self._glossary_text: str = glossary or ""
+        self._glossary_entries: List[Tuple[str, str]] = parse_glossary(self._glossary_text)
         self._cache: OrderedDict[Tuple[str, str, str], str] = OrderedDict()
         self._history: Deque[Tuple[str, str]] = deque(maxlen=max(0, context_window))
         self.api_call_count: int = 0
@@ -193,6 +282,14 @@ class _BaseSubtitleTranslator:
         if tone in TONE_PRESETS:
             self.tone = tone
 
+    def set_glossary(self, glossary: str) -> None:
+        new_text = glossary or ""
+        new_entries = parse_glossary(new_text)
+        if new_entries != self._glossary_entries:
+            self._cache.clear()
+        self._glossary_text = new_text
+        self._glossary_entries = new_entries
+
     def clear_cache(self) -> None:
         self._cache.clear()
 
@@ -200,7 +297,15 @@ class _BaseSubtitleTranslator:
         self._history.clear()
 
     def _system_instruction(self) -> str:
-        return TONE_PRESETS.get(self.tone, TONE_PRESETS["general"])["instruction"]
+        base = TONE_PRESETS.get(self.tone, TONE_PRESETS["general"])["instruction"]
+        if not self._glossary_entries:
+            return base
+        lines = "\n".join(f"- {src} => {dst}" for src, dst in self._glossary_entries)
+        return (
+            f"{base}\n\n"
+            "พจนานุกรมชื่อตัวละครและศัพท์เฉพาะ (บังคับใช้คำแปลต่อไปนี้ให้ตรงกันทุกครั้งที่พบ):\n"
+            f"{lines}"
+        )
 
     def _record_history(self, source: str, translated: str) -> None:
         if not source or not translated:
@@ -258,14 +363,16 @@ class GeminiTranslator(_BaseSubtitleTranslator):
         env_path: Optional[str] = None,
         model_name: Optional[str] = None,
         max_cache_size: int = 2000,
-        timeout_seconds: float = 25.0,
+        timeout_seconds: float = 10.0,
         context_window: int = 3,
         tone: str = "general",
+        glossary: str = "",
     ) -> None:
         super().__init__(
             max_cache_size=max_cache_size,
             context_window=context_window,
             tone=tone,
+            glossary=glossary,
         )
         resolved_env = Path(env_path) if env_path else get_env_path()
         load_dotenv(dotenv_path=resolved_env, override=True)
@@ -292,15 +399,36 @@ class GeminiTranslator(_BaseSubtitleTranslator):
                 system_instruction=system_instruction,
                 generation_config={
                     "temperature": 0.2,
-                    "max_output_tokens": 512,
-                    "thinking_level": "minimal",
+                    "max_output_tokens": 1024,
+                    "thinking_level": self._thinking_level(),
                 },
                 store=False,
                 timeout=self.timeout_seconds,
             )
         except Exception as exc:
-            raise TranslatorAPIError(self._format_api_error(exc)) from exc
-        return getattr(interaction, "output_text", None) or ""
+            error_type = TranslatorAuthError if self._is_auth_error(exc) else TranslatorAPIError
+            raise error_type(self._format_api_error(exc)) from exc
+        output_text = (getattr(interaction, "output_text", None) or "").strip()
+        if not output_text:
+            status = getattr(interaction, "status", None)
+            errors = getattr(interaction, "errors", None)
+            detail = f"status={status}" if status else "empty response"
+            if errors:
+                detail += f", errors={errors}"
+            raise TranslatorAPIError(f"Gemini ไม่ส่งคำแปลกลับมา ({detail})")
+        return output_text
+
+    def _thinking_level(self) -> str:
+        name = self.model_name.removeprefix("models/")
+        return "minimal" if name.startswith(_MINIMAL_THINKING_PREFIXES) else "low"
+
+    @staticmethod
+    def _is_auth_error(exc: Exception) -> bool:
+        # An invalid Gemini key is reported as HTTP 400, so check the message as well
+        if getattr(exc, "status_code", None) in (401, 403) or getattr(exc, "code", None) in (401, 403):
+            return True
+        lower = str(exc).lower()
+        return "api key not valid" in lower or "api_key_invalid" in lower
 
     @staticmethod
     def _format_api_error(exc: Exception) -> str:
@@ -327,11 +455,13 @@ class OllamaTranslator(_BaseSubtitleTranslator):
         timeout_seconds: float = 30.0,
         context_window: int = 3,
         tone: str = "general",
+        glossary: str = "",
     ) -> None:
         super().__init__(
             max_cache_size=max_cache_size,
             context_window=context_window,
             tone=tone,
+            glossary=glossary,
         )
         self.model_name = (model_name or DEFAULT_OLLAMA_MODEL).strip()
         self.base_url = (base_url or DEFAULT_OLLAMA_URL).strip().rstrip("/")
@@ -342,7 +472,7 @@ class OllamaTranslator(_BaseSubtitleTranslator):
         payload = {
             "model": self.model_name,
             "stream": False,
-            "options": {"temperature": 0.2, "num_predict": 256},
+            "options": {"temperature": 0.2, "num_predict": 512},
             "messages": [
                 {"role": "system", "content": system_instruction},
                 {"role": "user", "content": prompt},

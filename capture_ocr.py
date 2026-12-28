@@ -36,12 +36,13 @@ class CaptureResult:
     diff_score: float
 
 
-def is_valid_subtitle_text(text: str, min_length: int = 2) -> bool:
+def is_valid_subtitle_text(text: str, min_length: int = 2, lang: str = "en") -> bool:
     """Return True if OCR text is meaningful and not short noise or symbols-only."""
     if not text:
         return False
     cleaned = _WHITESPACE_RE.sub(" ", text).strip()
-    if len(cleaned) < min_length:
+    effective_min = 1 if lang.startswith(("ja", "ko", "zh")) else min_length
+    if len(cleaned) < effective_min:
         return False
     # Skip strings containing only symbols, punctuation, or stray digits
     if not _LETTER_RE.search(cleaned):
@@ -66,16 +67,21 @@ class ScreenOCREngine:
 
     def __init__(
         self,
-        diff_threshold: float = 2.5,
+        diff_threshold: float = 2.0,
+        pixel_diff_threshold: int = 25,
+        changed_pixel_ratio: float = 0.008,
         black_mean_threshold: float = 1.5,
         black_max_threshold: int = 8,
     ) -> None:
         self.diff_threshold = diff_threshold
+        self.pixel_diff_threshold = pixel_diff_threshold
+        self.changed_pixel_ratio = changed_pixel_ratio
         self.black_mean_threshold = black_mean_threshold
         self.black_max_threshold = black_max_threshold
 
         self._sct: Optional[mss.mss] = None
-        self._prev_gray: Optional[np.ndarray] = None
+        self._last_ocr_gray: Optional[np.ndarray] = None
+        self._latest_gray: Optional[np.ndarray] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     def _ensure_sct(self) -> mss.mss:
@@ -91,7 +97,8 @@ class ScreenOCREngine:
 
     def reset(self) -> None:
         """Reset cached frame state (call when starting or changing region)."""
-        self._prev_gray = None
+        self._last_ocr_gray = None
+        self._latest_gray = None
 
     def close(self) -> None:
         """Release mss and asyncio loop resources."""
@@ -109,7 +116,8 @@ class ScreenOCREngine:
                 pass
             self._loop = None
 
-        self._prev_gray = None
+        self._last_ocr_gray = None
+        self._latest_gray = None
 
     def capture_region(self, region: Dict[str, int]) -> CaptureResult:
         """Capture region via mss and compute grayscale change score with numpy.
@@ -141,15 +149,21 @@ class ScreenOCREngine:
             and float(gray.mean()) <= self.black_mean_threshold
         )
 
-        if self._prev_gray is None or self._prev_gray.shape != gray.shape:
+        if self._last_ocr_gray is None or self._last_ocr_gray.shape != gray.shape:
             changed = True
             diff_score = 255.0
         else:
-            diff = np.abs(gray.astype(np.int16) - self._prev_gray.astype(np.int16))
+            diff = np.abs(gray.astype(np.int16) - self._last_ocr_gray.astype(np.int16))
             diff_score = float(np.mean(diff))
-            changed = diff_score >= self.diff_threshold
+            high_diff_ratio = float(np.mean(diff >= self.pixel_diff_threshold))
+            changed = (
+                diff_score >= self.diff_threshold
+                or high_diff_ratio >= self.changed_pixel_ratio
+            )
 
-        self._prev_gray = gray
+        # Keep latest gray frame; only commit to _last_ocr_gray when OCR actually runs
+        # so changes occurring during the OCR throttle window are never silently lost.
+        self._latest_gray = gray
 
         # Convert BGRA to RGB PIL Image for winocr
         pil_image = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
@@ -166,6 +180,9 @@ class ScreenOCREngine:
             raise OCREngineError(
                 "ไม่พบไลบรารี winocr กรุณาติดตั้งด้วยคำสั่ง: pip install winocr"
             )
+
+        if self._latest_gray is not None:
+            self._last_ocr_gray = self._latest_gray
 
         loop = self._ensure_loop()
         try:
